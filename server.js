@@ -1,422 +1,219 @@
-require('dotenv').config();
-const express = require('express');
-const path = require('path');
+import express from "express";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
-const PORT = process.env.PORT || 3000;
-
-const API_URL = process.env.BOSMI_API_URL || '';
-const QUERY_URL =
-  process.env.BOSMI_QUERY_URL ||
-  'https://api.bosmi.org/bsmpay/stkpushquery/v3/processrequest';
-const INTERVAL_MS = Number(process.env.INTERVAL_MS || 4000);
-const POLL_DELAY_MS = Number(process.env.POLL_DELAY_MS || 5000);
-const POLL_ATTEMPTS = Number(process.env.POLL_ATTEMPTS || 3);
-
-app.use((req, res, next) => {
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
-  if (req.method === 'OPTIONS') return res.sendStatus(204);
-  next();
-});
-
 app.use(express.json());
-app.use(express.static(path.join(__dirname, 'public')));
+app.use(express.static(path.join(__dirname, "public")));
 
-const state = {
-  running: false,
-  stopRequested: false,
-  batchId: null,
-  total: 0,
-  processed: 0,
-  succeeded: 0,
-  failed: 0,
-  currentPhone: null,
-  lastTransactionId: null,
-  lastQueryStatus: null,
-  lastQueryResponse: null,
-};
+const BOSMI_URL = "https://api.bosmi.org/bsmpay/stkpushquery/v3/processrequest";
+const INTERVAL_MS = Number(process.env.INTERVAL_MS || 4000);
+
+function getApiKeys() {
+  const numbered = Object.keys(process.env)
+    .filter((k) => /^BOSMI_API_KEY_\d+$/.test(k) && process.env[k]?.trim())
+    .sort((a, b) => Number(a.split("_").pop()) - Number(b.split("_").pop()))
+    .map((k) => process.env[k].trim());
+
+  if (numbered.length > 0) return numbered;
+  if (process.env.BOSMI_API_KEY?.trim()) return [process.env.BOSMI_API_KEY.trim()];
+  return [];
+}
+
+function normalizeLocalPhone(raw) {
+  const digits = String(raw || "").replace(/\D/g, "");
+  if (/^254[17]\d{8}$/.test(digits)) return `0${digits.slice(3)}`;
+  if (/^[17]\d{8}$/.test(digits)) return `0${digits}`;
+  if (/^0[17]\d{8}$/.test(digits)) return digits;
+  return null;
+}
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-function logEvent(event, data = {}) {
-  console.log(
-    JSON.stringify({
-      ts: new Date().toISOString(),
-      event,
-      ...data,
-    })
-  );
+const queue = [];
+let working = false;
+let stopRequested = false;
+let keyCursor = 0;
+let batchSeq = 0;
+
+const state = {
+  batchId: null,
+  total: 0,
+  done: 0,
+  ok: 0,
+  failed: 0,
+  running: false,
+  recent: [],
+};
+
+function pushRecent(entry) {
+  state.recent.unshift(entry);
+  if (state.recent.length > 50) state.recent.pop();
 }
 
-function normalizePhone(raw) {
-  const digits = String(raw || '').replace(/\D/g, '');
-  if (/^254[17]\d{8}$/.test(digits)) return '0' + digits.slice(3);
-  if (/^0[17]\d{8}$/.test(digits)) return digits;
-  if (/^[17]\d{8}$/.test(digits)) return '0' + digits;
-  return null;
-}
-
-function parsePhones(input) {
-  const items = Array.isArray(input)
-    ? input
-    : String(input || '').split(/[\s,;]+/);
-
-  const valid = [];
-  const invalid = [];
-
-  for (const item of items) {
-    const trimmed = String(item || '').trim();
-    if (!trimmed) continue;
-    const normalized = normalizePhone(trimmed);
-    if (normalized) valid.push(normalized);
-    else invalid.push(trimmed);
-  }
-
-  return { valid, invalid };
-}
-
-function parseBody(rawText) {
-  try {
-    return JSON.parse(rawText);
-  } catch (_) {
-    return rawText;
-  }
-}
-
-function isGatewayError(httpOk, body) {
-  if (!httpOk) return true;
-  if (body && typeof body === 'object') {
-    if (String(body.status || '').toLowerCase() === 'error') return true;
-    if (body.success === false) return true;
-  }
-  return false;
-}
-
-function extractTransactionId(body) {
-  if (!body || typeof body !== 'object') return null;
-  const candidates = [
-    body.transaction_id,
-    body.transactionId,
-    body.TransactionID,
-    body.checkout_request_id,
-    body.CheckoutRequestID,
-    body.reference,
-    body.data && body.data.transaction_id,
-    body.data && body.data.transactionId,
-    body.data && body.data.TransactionID,
-    body.data && body.data.reference,
-  ];
-  for (const val of candidates) {
-    if (typeof val === 'string' && val.trim()) return val.trim();
-  }
-  return null;
-}
-
-function extractQueryStatus(body, httpStatus) {
-  if (body && typeof body === 'object') {
-    const raw =
-      body.payment_status ||
-      body.txn_status ||
-      body.status ||
-      body.result ||
-      (body.data && (body.data.payment_status || body.data.txn_status || body.data.status));
-    if (raw !== undefined && raw !== null && String(raw).trim() !== '') {
-      return String(raw).trim();
-    }
-  }
-  return `HTTP ${httpStatus}`;
-}
-
-async function queryTransaction({ batchId, phone, transactionId }) {
-  const queryUsername = process.env.BOSMI_QUERY_USERNAME || process.env.BOSMI_USERNAME;
-  const payload = {
-    api_key: process.env.BOSMI_API_KEY,
-    username: queryUsername,
-    transaction_id: transactionId,
-  };
-
-  for (let attempt = 1; attempt <= POLL_ATTEMPTS; attempt++) {
-    if (state.stopRequested) break;
-
-    await sleep(POLL_DELAY_MS);
-    const startedAt = Date.now();
-
-    logEvent('stk_query_sending', {
-      batchId,
-      phone,
-      transactionId,
-      attempt,
-      maxAttempts: POLL_ATTEMPTS,
-      queryUrl: QUERY_URL,
-    });
-
-    try {
-      const res = await fetch(QUERY_URL, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-
-      const rawText = await res.text();
-      const body = parseBody(rawText);
-      const durationMs = Date.now() - startedAt;
-      const queryStatus = extractQueryStatus(body, res.status);
-
-      state.lastQueryStatus = queryStatus;
-      state.lastQueryResponse = {
-        transactionId,
-        phone,
-        attempt,
-        httpStatus: res.status,
-        durationMs,
-        checkedAt: new Date().toISOString(),
-        body,
-      };
-
-      logEvent('stk_query_response', {
-        batchId,
-        phone,
-        transactionId,
-        attempt,
-        status: res.status,
-        queryStatus,
-        durationMs,
-        body,
-      });
-
-      const statusStr = String(queryStatus).toLowerCase();
-      if (statusStr && !['pending', 'processing', 'queued', 'in_progress'].includes(statusStr)) {
-        return body;
-      }
-    } catch (err) {
-      state.lastQueryStatus = `Error: ${err.message}`;
-      state.lastQueryResponse = {
-        transactionId,
-        phone,
-        attempt,
-        durationMs: Date.now() - startedAt,
-        checkedAt: new Date().toISOString(),
-        error: err.message,
-      };
-
-      logEvent('stk_query_error', {
-        batchId,
-        phone,
-        transactionId,
-        attempt,
-        durationMs: Date.now() - startedAt,
-        error: err.message,
-      });
-    }
-  }
-
-  return null;
-}
-
-async function runBatch({ batchId, phones, amount, email }) {
+async function processQueue() {
+  if (working) return;
+  working = true;
   state.running = true;
-  state.stopRequested = false;
-  state.batchId = batchId;
-  state.total = phones.length;
-  state.processed = 0;
-  state.succeeded = 0;
-  state.failed = 0;
-  state.currentPhone = null;
-  state.lastTransactionId = null;
-  state.lastQueryStatus = null;
-  state.lastQueryResponse = null;
 
-  logEvent('batch_start', {
-    batchId,
-    total: phones.length,
-    amount,
-    intervalMs: INTERVAL_MS,
-    apiUrl: API_URL,
-    queryUrl: QUERY_URL,
-  });
-
-  for (let i = 0; i < phones.length; i++) {
-    if (state.stopRequested) {
-      logEvent('batch_stopped', {
-        batchId,
-        processed: state.processed,
-        total: state.total,
-      });
+  while (queue.length > 0) {
+    if (stopRequested) {
+      const dropped = queue.length;
+      queue.length = 0;
+      stopRequested = false;
+      console.log(`[batch:${state.batchId}] STOPPED dropped=${dropped}`);
       break;
     }
 
-    const phone = phones[i];
-    state.currentPhone = phone;
+    const job = queue.shift();
+    const keys = getApiKeys();
+    const username = process.env.BOSMI_USERNAME?.trim();
+    const email = process.env.BOSMI_EMAIL?.trim();
 
-    const payload = {
-      api_key: process.env.BOSMI_API_KEY,
-      username: process.env.BOSMI_USERNAME,
-      email: email || process.env.BOSMI_EMAIL,
-      phone,
-      amount: Number(amount),
-    };
-
-    logEvent('stk_sending', {
-      batchId,
-      index: i + 1,
-      total: phones.length,
-      phone,
-      amount: payload.amount,
-      apiUrl: API_URL,
-    });
-
-    const startedAt = Date.now();
-    try {
-      const response = await fetch(API_URL, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-
-      const rawText = await response.text();
-      const parsedBody = parseBody(rawText);
-      const durationMs = Date.now() - startedAt;
-
-      if (!isGatewayError(response.ok, parsedBody)) {
-        state.succeeded += 1;
-        const transactionId = extractTransactionId(parsedBody);
-        state.lastTransactionId = transactionId;
-
-        logEvent('stk_response', {
-          batchId,
-          index: i + 1,
-          total: phones.length,
-          phone,
-          status: response.status,
-          durationMs,
-          transactionId,
-          body: parsedBody,
-        });
-
-        if (transactionId && !state.stopRequested) {
-          await queryTransaction({ batchId, phone, transactionId });
-        } else if (!transactionId) {
-          logEvent('stk_missing_tx_id', {
-            batchId,
-            index: i + 1,
-            phone,
-            body: parsedBody,
-          });
-        }
-      } else {
-        state.failed += 1;
-        logEvent('stk_http_error', {
-          batchId,
-          index: i + 1,
-          total: phones.length,
-          phone,
-          status: response.status,
-          durationMs,
-          body: parsedBody,
-        });
-      }
-    } catch (err) {
-      state.failed += 1;
-      logEvent('stk_network_error', {
-        batchId,
-        index: i + 1,
-        total: phones.length,
-        phone,
-        durationMs: Date.now() - startedAt,
-        error: err.message,
-      });
+    if (keys.length === 0 || !username || !email) {
+      state.done++;
+      state.failed++;
+      console.error(`[batch:${job.batchId}] [${job.index}/${job.total}] FAIL phone=${job.phone} missing_env`);
+      pushRecent({ ...job, status: 500, ok: false, body: "Missing BOSMI_* env vars" });
+      if (queue.length > 0) await sleep(INTERVAL_MS);
+      continue;
     }
 
-    state.processed += 1;
+    const keySlot = (keyCursor % keys.length) + 1;
+    const api_key = keys[keyCursor % keys.length];
+    keyCursor++;
 
-    if (i < phones.length - 1 && !state.stopRequested) {
-      logEvent('waiting', { batchId, waitMs: INTERVAL_MS });
+    console.log(
+      `[batch:${job.batchId}] [${job.index}/${job.total}] SEND phone=${job.phone} amount=${job.amount} key=#${keySlot}`
+    );
+
+    try {
+      const upstream = await fetch(BOSMI_URL, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          api_key,
+          username,
+          email,
+          phone: job.phone,
+          amount: job.amount,
+        }),
+        signal: AbortSignal.timeout(20000),
+      });
+
+      const raw = (await upstream.text()).replace(/\s+/g, " ").trim();
+      const ok = upstream.ok;
+      state.done++;
+      if (ok) state.ok++;
+      else state.failed++;
+
+      console.log(
+        `[batch:${job.batchId}] [${job.index}/${job.total}] ${ok ? "OK" : "ERR"} status=${upstream.status} phone=${job.phone} body=${raw.slice(0, 300)}`
+      );
+      pushRecent({ ...job, status: upstream.status, ok, body: raw.slice(0, 200) });
+    } catch (err) {
+      state.done++;
+      state.failed++;
+      console.error(
+        `[batch:${job.batchId}] [${job.index}/${job.total}] NET_ERR phone=${job.phone} msg=${err.message}`
+      );
+      pushRecent({ ...job, status: 0, ok: false, body: err.message });
+    }
+
+    if (queue.length > 0 && !stopRequested) {
+      console.log(`[batch:${job.batchId}] WAIT ${INTERVAL_MS}ms remaining=${queue.length}`);
       await sleep(INTERVAL_MS);
     }
   }
 
-  logEvent('batch_complete', {
-    batchId,
-    total: state.total,
-    processed: state.processed,
-    succeeded: state.succeeded,
-    failed: state.failed,
-  });
-
+  console.log(
+    `[batch:${state.batchId}] COMPLETE done=${state.done}/${state.total} ok=${state.ok} failed=${state.failed}`
+  );
+  working = false;
   state.running = false;
-  state.currentPhone = null;
 }
 
-app.get('/health', (req, res) => {
-  res.status(200).json({ ok: true, running: state.running });
+app.get("/health", (_req, res) => {
+  res.json({ ok: true, queued: queue.length, running: working });
 });
 
-app.get('/api/status', (req, res) => {
-  res.json(state);
+app.get("/api/status", (_req, res) => {
+  res.json({ ...state, queued: queue.length, intervalMs: INTERVAL_MS });
 });
 
-app.post('/api/stop', (req, res) => {
-  if (!state.running) {
-    return res.json({ ok: true, message: 'No active batch.' });
-  }
-  state.stopRequested = true;
-  logEvent('stop_requested', { batchId: state.batchId });
-  res.json({ ok: true, message: 'Stopping after current request.' });
+app.post("/api/stop", (_req, res) => {
+  if (queue.length > 0 || working) stopRequested = true;
+  res.json({ stopping: true, queued: queue.length });
 });
 
-app.post('/api/start', (req, res) => {
-  if (state.running) {
-    return res.status(409).json({ error: 'A batch is already running.' });
+app.post("/api/enqueue", (req, res) => {
+  const amount = Math.round(Number(req.body?.amount));
+  const rawList = Array.isArray(req.body?.phones)
+    ? req.body.phones
+    : String(req.body?.phones || "").split(/[\s,;]+/);
+
+  if (!Number.isInteger(amount) || amount < 1) {
+    return res.status(400).json({ error: "amount must be a positive integer" });
   }
 
-  if (!API_URL) {
-    return res.status(500).json({ error: 'Missing BOSMI_API_URL in environment variables.' });
+  const valid = [];
+  const invalid = [];
+  for (const item of rawList) {
+    const trimmed = String(item || "").trim();
+    if (!trimmed) continue;
+    const normalized = normalizeLocalPhone(trimmed);
+    if (normalized) valid.push(normalized);
+    else invalid.push(trimmed);
   }
 
-  if (!process.env.BOSMI_API_KEY || !process.env.BOSMI_USERNAME) {
-    return res.status(500).json({
-      error: 'Missing BOSMI_API_KEY or BOSMI_USERNAME in environment variables.',
-    });
-  }
-
-  const amount = Number(req.body.amount);
-  if (!Number.isFinite(amount) || amount <= 0) {
-    return res.status(400).json({ error: 'Amount must be greater than 0.' });
-  }
-
-  const email = (req.body.email || process.env.BOSMI_EMAIL || '').trim();
-  if (!email) {
-    return res.status(400).json({ error: 'Email is required.' });
-  }
-
-  const { valid, invalid } = parsePhones(req.body.phones);
   if (valid.length === 0) {
-    return res.status(400).json({ error: 'No valid Kenyan numbers found.', invalid });
+    return res.status(400).json({ error: "No valid numbers found", invalid });
   }
 
-  const batchId = `batch_${Date.now()}`;
-  res.status(202).json({
-    ok: true,
-    batchId,
-    queued: valid.length,
-    invalid,
-    intervalMs: INTERVAL_MS,
+  stopRequested = false;
+  if (!working && queue.length === 0) {
+    batchSeq++;
+    state.batchId = batchSeq;
+    state.total = 0;
+    state.done = 0;
+    state.ok = 0;
+    state.failed = 0;
+    state.recent = [];
+  }
+
+  const startIndex = state.total;
+  state.total += valid.length;
+
+  valid.forEach((phone, i) => {
+    queue.push({
+      batchId: state.batchId,
+      index: startIndex + i + 1,
+      total: state.total,
+      phone,
+      amount,
+    });
   });
 
-  runBatch({ batchId, phones: valid, amount, email }).catch((err) => {
-    logEvent('batch_crash', { batchId, error: err.message });
-    state.running = false;
-    state.currentPhone = null;
+  // Keep total accurate on queued items if appended mid-batch
+  for (const item of queue) item.total = state.total;
+
+  console.log(
+    `[batch:${state.batchId}] ENQUEUED count=${valid.length} invalid=${invalid.length} amount=${amount} interval=${INTERVAL_MS}ms`
+  );
+
+  processQueue();
+
+  return res.status(202).json({
+    batchId: state.batchId,
+    accepted: valid.length,
+    invalid,
+    queued: queue.length,
+    intervalMs: INTERVAL_MS,
   });
 });
 
-app.listen(PORT, () => {
-  logEvent('server_started', {
-    port: PORT,
-    intervalMs: INTERVAL_MS,
-    apiUrl: API_URL,
-    queryUrl: QUERY_URL,
-  });
+const port = process.env.PORT || 3000;
+app.listen(port, "0.0.0.0", () => {
+  console.log(`bosmi-stk-bot listening on :${port} interval=${INTERVAL_MS}ms keys=${getApiKeys().length}`);
 });
