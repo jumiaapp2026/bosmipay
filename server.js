@@ -5,10 +5,13 @@ const path = require('path');
 const app = express();
 const PORT = process.env.PORT || 3000;
 
-const API_URL =
-  process.env.BOSMI_API_URL ||
+const API_URL = process.env.BOSMI_API_URL || '';
+const QUERY_URL =
+  process.env.BOSMI_QUERY_URL ||
   'https://api.bosmi.org/bsmpay/stkpushquery/v3/processrequest';
 const INTERVAL_MS = Number(process.env.INTERVAL_MS || 4000);
+const POLL_DELAY_MS = Number(process.env.POLL_DELAY_MS || 5000);
+const POLL_ATTEMPTS = Number(process.env.POLL_ATTEMPTS || 3);
 
 app.use((req, res, next) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
@@ -30,6 +33,7 @@ const state = {
   succeeded: 0,
   failed: 0,
   currentPhone: null,
+  lastTransactionId: null,
 };
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -71,6 +75,109 @@ function parsePhones(input) {
   return { valid, invalid };
 }
 
+function parseBody(rawText) {
+  try {
+    return JSON.parse(rawText);
+  } catch (_) {
+    return rawText;
+  }
+}
+
+function isGatewayError(httpOk, body) {
+  if (!httpOk) return true;
+  if (body && typeof body === 'object') {
+    if (String(body.status || '').toLowerCase() === 'error') return true;
+    if (body.success === false) return true;
+  }
+  return false;
+}
+
+function extractTransactionId(body) {
+  if (!body || typeof body !== 'object') return null;
+  const candidates = [
+    body.transaction_id,
+    body.transactionId,
+    body.TransactionID,
+    body.checkout_request_id,
+    body.CheckoutRequestID,
+    body.reference,
+    body.data && body.data.transaction_id,
+    body.data && body.data.transactionId,
+    body.data && body.data.TransactionID,
+    body.data && body.data.reference,
+  ];
+  for (const val of candidates) {
+    if (typeof val === 'string' && val.trim()) return val.trim();
+  }
+  return null;
+}
+
+async function queryTransaction({ batchId, phone, transactionId }) {
+  const queryUsername = process.env.BOSMI_QUERY_USERNAME || process.env.BOSMI_USERNAME;
+  const payload = {
+    api_key: process.env.BOSMI_API_KEY,
+    username: queryUsername,
+    transaction_id: transactionId,
+  };
+
+  for (let attempt = 1; attempt <= POLL_ATTEMPTS; attempt++) {
+    if (state.stopRequested) break;
+
+    await sleep(POLL_DELAY_MS);
+    const startedAt = Date.now();
+
+    logEvent('stk_query_sending', {
+      batchId,
+      phone,
+      transactionId,
+      attempt,
+      maxAttempts: POLL_ATTEMPTS,
+      queryUrl: QUERY_URL,
+    });
+
+    try {
+      const res = await fetch(QUERY_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+
+      const rawText = await res.text();
+      const body = parseBody(rawText);
+      const durationMs = Date.now() - startedAt;
+
+      logEvent('stk_query_response', {
+        batchId,
+        phone,
+        transactionId,
+        attempt,
+        status: res.status,
+        durationMs,
+        body,
+      });
+
+      const statusStr = String(
+        (body && (body.payment_status || body.txn_status || body.status || body.result)) || ''
+      ).toLowerCase();
+
+      if (statusStr && !['pending', 'processing', 'queued', 'in_progress'].includes(statusStr)) {
+        return body;
+      }
+    } catch (err) {
+      logEvent('stk_query_error', {
+        batchId,
+        phone,
+        transactionId,
+        attempt,
+        durationMs: Date.now() - startedAt,
+        error: err.message,
+      });
+    }
+  }
+
+  return null;
+}
+
 async function runBatch({ batchId, phones, amount, email }) {
   state.running = true;
   state.stopRequested = false;
@@ -80,6 +187,7 @@ async function runBatch({ batchId, phones, amount, email }) {
   state.succeeded = 0;
   state.failed = 0;
   state.currentPhone = null;
+  state.lastTransactionId = null;
 
   logEvent('batch_start', {
     batchId,
@@ -87,6 +195,7 @@ async function runBatch({ batchId, phones, amount, email }) {
     amount,
     intervalMs: INTERVAL_MS,
     apiUrl: API_URL,
+    queryUrl: QUERY_URL,
   });
 
   for (let i = 0; i < phones.length; i++) {
@@ -116,6 +225,7 @@ async function runBatch({ batchId, phones, amount, email }) {
       total: phones.length,
       phone,
       amount: payload.amount,
+      apiUrl: API_URL,
     });
 
     const startedAt = Date.now();
@@ -127,15 +237,14 @@ async function runBatch({ batchId, phones, amount, email }) {
       });
 
       const rawText = await response.text();
-      let parsedBody = rawText;
-      try {
-        parsedBody = JSON.parse(rawText);
-      } catch (_) {}
-
+      const parsedBody = parseBody(rawText);
       const durationMs = Date.now() - startedAt;
 
-      if (response.ok) {
+      if (!isGatewayError(response.ok, parsedBody)) {
         state.succeeded += 1;
+        const transactionId = extractTransactionId(parsedBody);
+        state.lastTransactionId = transactionId;
+
         logEvent('stk_response', {
           batchId,
           index: i + 1,
@@ -143,8 +252,20 @@ async function runBatch({ batchId, phones, amount, email }) {
           phone,
           status: response.status,
           durationMs,
+          transactionId,
           body: parsedBody,
         });
+
+        if (transactionId && !state.stopRequested) {
+          await queryTransaction({ batchId, phone, transactionId });
+        } else if (!transactionId) {
+          logEvent('stk_missing_tx_id', {
+            batchId,
+            index: i + 1,
+            phone,
+            body: parsedBody,
+          });
+        }
       } else {
         state.failed += 1;
         logEvent('stk_http_error', {
@@ -211,6 +332,10 @@ app.post('/api/start', (req, res) => {
     return res.status(409).json({ error: 'A batch is already running.' });
   }
 
+  if (!API_URL) {
+    return res.status(500).json({ error: 'Missing BOSMI_API_URL in environment variables.' });
+  }
+
   if (!process.env.BOSMI_API_KEY || !process.env.BOSMI_USERNAME) {
     return res.status(500).json({
       error: 'Missing BOSMI_API_KEY or BOSMI_USERNAME in environment variables.',
@@ -249,5 +374,10 @@ app.post('/api/start', (req, res) => {
 });
 
 app.listen(PORT, () => {
-  logEvent('server_started', { port: PORT, intervalMs: INTERVAL_MS, apiUrl: API_URL });
+  logEvent('server_started', {
+    port: PORT,
+    intervalMs: INTERVAL_MS,
+    apiUrl: API_URL,
+    queryUrl: QUERY_URL,
+  });
 });
