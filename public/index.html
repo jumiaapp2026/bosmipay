@@ -3,13 +3,19 @@
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>STK Push Queue</title>
 <style>
-body{font-family:system-ui,sans-serif;background:#0f172a;color:#e2e8f0;max-width:640px;margin:32px auto;padding:0 16px}
+body{font-family:system-ui,sans-serif;background:#0f172a;color:#e2e8f0;max-width:680px;margin:32px auto;padding:0 16px}
 label{display:block;margin:14px 0 6px;font-size:14px;color:#94a3b8}
 input,textarea,button{width:100%;box-sizing:border-box;border-radius:8px;border:1px solid #334155;background:#1e293b;color:#f8fafc;padding:10px 12px;font-size:15px}
 textarea{min-height:170px;font-family:ui-monospace,monospace}
 .row{display:grid;grid-template-columns:1fr 2fr;gap:12px}.actions{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:14px}
+.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-top:14px}
+.meta-row{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px}
+.card{background:#1e293b;border:1px solid #334155;border-radius:8px;padding:10px}.card small{display:block;color:#94a3b8;font-size:12px}.card b{font-size:16px}
+.bar{height:8px;background:#1e293b;border-radius:999px;overflow:hidden;margin:10px 0}.bar i{display:block;height:100%;width:0;background:#22c55e;transition:width .2s}
+.mono{font-family:ui-monospace,monospace;word-break:break-all}
 button{cursor:pointer;font-weight:600;background:#16a34a;border:0}button.stop{background:#dc2626}
 pre{background:#020617;border:1px solid #1e293b;border-radius:8px;padding:12px;font-size:13px;white-space:pre-wrap}
+@media (max-width:560px){.stats,.meta-row,.row{grid-template-columns:1fr}}
 </style>
 </head>
 <body>
@@ -24,15 +30,47 @@ pre{background:#020617;border:1px solid #1e293b;border-radius:8px;padding:12px;f
   <button id="startBtn" type="button">Start Queue</button>
   <button id="stopBtn" class="stop" type="button">Stop</button>
 </div>
-<label>Queue status</label>
-<pre id="status">Idle</pre>
+<div class="stats">
+  <div class="card"><small>State</small><b id="runState">Idle</b></div>
+  <div class="card"><small>Progress</small><b id="progress">0 / 0</b></div>
+  <div class="card"><small>OK / Failed</small><b id="counts">0 / 0</b></div>
+  <div class="card"><small>Current phone</small><b id="currentPhone" class="mono">-</b></div>
+</div>
+<div class="bar"><i id="barFill"></i></div>
+<div class="meta-row">
+  <div class="card"><small>Last transaction ID</small><b id="lastTxId" class="mono">-</b></div>
+  <div class="card"><small>Latest query status</small><b id="lastQueryStatus" class="mono">-</b></div>
+</div>
+<label>Latest query response</label>
+<pre id="queryResponse" class="mono">No query response yet</pre>
+<label>Raw status</label>
+<pre id="status" class="mono">Idle</pre>
 <script>
 const statusEl = document.getElementById('status');
+const queryEl = document.getElementById('queryResponse');
+let polling = false;
+function render(d) {
+  const total = Number(d.total || 0);
+  const processed = Number(d.processed || 0);
+  const pct = total ? Math.round((processed / total) * 100) : 0;
+  document.getElementById('runState').textContent = d.running ? (d.stopRequested ? 'Stopping' : 'Running') : 'Idle';
+  document.getElementById('progress').textContent = `${processed} / ${total} (${pct}%)`;
+  document.getElementById('counts').textContent = `${d.succeeded || 0} / ${d.failed || 0}`;
+  document.getElementById('currentPhone').textContent = d.currentPhone || '-';
+  document.getElementById('lastTxId').textContent = d.lastTransactionId || '-';
+  document.getElementById('lastQueryStatus').textContent = d.lastQueryStatus || '-';
+  document.getElementById('barFill').style.width = `${pct}%`;
+  queryEl.textContent = d.lastQueryResponse ? JSON.stringify(d.lastQueryResponse, null, 2) : 'No query response yet';
+  statusEl.textContent = JSON.stringify(d, null, 2);
+}
 async function refresh() {
+  if (polling) return;
+  polling = true;
   try {
     const r = await fetch('/api/status');
-    statusEl.textContent = JSON.stringify(await r.json(), null, 2);
+    render(await r.json());
   } catch (e) { statusEl.textContent = 'Status error: ' + e.message; }
+  finally { polling = false; }
 }
 document.getElementById('startBtn').onclick = async () => {
   const r = await fetch('/api/start', {
@@ -45,10 +83,12 @@ document.getElementById('startBtn').onclick = async () => {
     })
   });
   statusEl.textContent = JSON.stringify(await r.json(), null, 2);
+  refresh();
 };
 document.getElementById('stopBtn').onclick = async () => {
   const r = await fetch('/api/stop', { method: 'POST' });
   statusEl.textContent = JSON.stringify(await r.json(), null, 2);
+  refresh();
 };
 refresh();
 setInterval(refresh, 2000);
