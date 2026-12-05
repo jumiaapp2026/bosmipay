@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>STK Push Queue</title>
+<style>
+body{font-family:system-ui,sans-serif;background:#0f172a;color:#e2e8f0;max-width:640px;margin:32px auto;padding:0 16px}
+label{display:block;margin:14px 0 6px;font-size:14px;color:#94a3b8}
+input,textarea,button{width:100%;box-sizing:border-box;border-radius:8px;border:1px solid #334155;background:#1e293b;color:#f8fafc;padding:10px 12px;font-size:15px}
+textarea{min-height:170px;font-family:ui-monospace,monospace}
+.row{display:grid;grid-template-columns:1fr 2fr;gap:12px}.actions{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:14px}
+button{cursor:pointer;font-weight:600;background:#16a34a;border:0}button.stop{background:#dc2626}
+pre{background:#020617;border:1px solid #1e293b;border-radius:8px;padding:12px;font-size:13px;white-space:pre-wrap}
+</style>
+</head>
+<body>
+<h2>STK Push Batch Sender (4s interval)</h2>
+<div class="row">
+  <div><label for="amount">Amount (KES)</label><input id="amount" type="number" min="1" value="100"></div>
+  <div><label for="email">Email (optional if set in Render)</label><input id="email" type="email" placeholder="your@email.com"></div>
+</div>
+<label for="phones">Phone numbers (one per line, or comma/space separated)</label>
+<textarea id="phones" placeholder="0712345678&#10;254722000111&#10;+254110222333"></textarea>
+<div class="actions">
+  <button id="startBtn" type="button">Start Queue</button>
+  <button id="stopBtn" class="stop" type="button">Stop</button>
+</div>
+<label>Queue status</label>
+<pre id="status">Idle</pre>
+<script>
+const statusEl = document.getElementById('status');
+async function refresh() {
+  try {
+    const r = await fetch('/api/status');
+    statusEl.textContent = JSON.stringify(await r.json(), null, 2);
+  } catch (e) { statusEl.textContent = 'Status error: ' + e.message; }
+}
+document.getElementById('startBtn').onclick = async () => {
+  const r = await fetch('/api/start', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      amount: document.getElementById('amount').value,
+      email: document.getElementById('email').value,
+      phones: document.getElementById('phones').value
+    })
+  });
+  statusEl.textContent = JSON.stringify(await r.json(), null, 2);
+};
+document.getElementById('stopBtn').onclick = async () => {
+  const r = await fetch('/api/stop', { method: 'POST' });
+  statusEl.textContent = JSON.stringify(await r.json(), null, 2);
+};
+refresh();
+setInterval(refresh, 2000);
+</script>
+</body>
+</html>
