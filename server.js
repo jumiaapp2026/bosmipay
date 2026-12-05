@@ -34,6 +34,8 @@ const state = {
   failed: 0,
   currentPhone: null,
   lastTransactionId: null,
+  lastQueryStatus: null,
+  lastQueryResponse: null,
 };
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -112,6 +114,21 @@ function extractTransactionId(body) {
   return null;
 }
 
+function extractQueryStatus(body, httpStatus) {
+  if (body && typeof body === 'object') {
+    const raw =
+      body.payment_status ||
+      body.txn_status ||
+      body.status ||
+      body.result ||
+      (body.data && (body.data.payment_status || body.data.txn_status || body.data.status));
+    if (raw !== undefined && raw !== null && String(raw).trim() !== '') {
+      return String(raw).trim();
+    }
+  }
+  return `HTTP ${httpStatus}`;
+}
+
 async function queryTransaction({ batchId, phone, transactionId }) {
   const queryUsername = process.env.BOSMI_QUERY_USERNAME || process.env.BOSMI_USERNAME;
   const payload = {
@@ -145,6 +162,18 @@ async function queryTransaction({ batchId, phone, transactionId }) {
       const rawText = await res.text();
       const body = parseBody(rawText);
       const durationMs = Date.now() - startedAt;
+      const queryStatus = extractQueryStatus(body, res.status);
+
+      state.lastQueryStatus = queryStatus;
+      state.lastQueryResponse = {
+        transactionId,
+        phone,
+        attempt,
+        httpStatus: res.status,
+        durationMs,
+        checkedAt: new Date().toISOString(),
+        body,
+      };
 
       logEvent('stk_query_response', {
         batchId,
@@ -152,18 +181,26 @@ async function queryTransaction({ batchId, phone, transactionId }) {
         transactionId,
         attempt,
         status: res.status,
+        queryStatus,
         durationMs,
         body,
       });
 
-      const statusStr = String(
-        (body && (body.payment_status || body.txn_status || body.status || body.result)) || ''
-      ).toLowerCase();
-
+      const statusStr = String(queryStatus).toLowerCase();
       if (statusStr && !['pending', 'processing', 'queued', 'in_progress'].includes(statusStr)) {
         return body;
       }
     } catch (err) {
+      state.lastQueryStatus = `Error: ${err.message}`;
+      state.lastQueryResponse = {
+        transactionId,
+        phone,
+        attempt,
+        durationMs: Date.now() - startedAt,
+        checkedAt: new Date().toISOString(),
+        error: err.message,
+      };
+
       logEvent('stk_query_error', {
         batchId,
         phone,
@@ -188,6 +225,8 @@ async function runBatch({ batchId, phones, amount, email }) {
   state.failed = 0;
   state.currentPhone = null;
   state.lastTransactionId = null;
+  state.lastQueryStatus = null;
+  state.lastQueryResponse = null;
 
   logEvent('batch_start', {
     batchId,
