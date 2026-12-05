@@ -1,97 +1,84 @@
 <!doctype html>
 <html lang="en">
 <head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>STK Push Queue</title>
-<style>
-body{font-family:system-ui,sans-serif;background:#0f172a;color:#e2e8f0;max-width:680px;margin:32px auto;padding:0 16px}
-label{display:block;margin:14px 0 6px;font-size:14px;color:#94a3b8}
-input,textarea,button{width:100%;box-sizing:border-box;border-radius:8px;border:1px solid #334155;background:#1e293b;color:#f8fafc;padding:10px 12px;font-size:15px}
-textarea{min-height:170px;font-family:ui-monospace,monospace}
-.row{display:grid;grid-template-columns:1fr 2fr;gap:12px}.actions{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:14px}
-.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-top:14px}
-.meta-row{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px}
-.card{background:#1e293b;border:1px solid #334155;border-radius:8px;padding:10px}.card small{display:block;color:#94a3b8;font-size:12px}.card b{font-size:16px}
-.bar{height:8px;background:#1e293b;border-radius:999px;overflow:hidden;margin:10px 0}.bar i{display:block;height:100%;width:0;background:#22c55e;transition:width .2s}
-.mono{font-family:ui-monospace,monospace;word-break:break-all}
-button{cursor:pointer;font-weight:600;background:#16a34a;border:0}button.stop{background:#dc2626}
-pre{background:#020617;border:1px solid #1e293b;border-radius:8px;padding:12px;font-size:13px;white-space:pre-wrap}
-@media (max-width:560px){.stats,.meta-row,.row{grid-template-columns:1fr}}
-</style>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Bosmi STK Bot</title>
+  <style>
+    :root { color-scheme: dark; font-family: system-ui, sans-serif; }
+    body { max-width: 680px; margin: 2rem auto; padding: 0 1rem; background: #111317; color: #e8ecf1; }
+    textarea, input { width: 100%; box-sizing: border-box; background: #1a1e25; color: #fff; border: 1px solid #2e3542; border-radius: 6px; padding: .65rem; font: inherit; }
+    textarea { min-height: 160px; font-family: ui-monospace, monospace; }
+    .row { display: flex; gap: .75rem; align-items: end; margin: .75rem 0 1rem; }
+    .row > div { flex: 1; }
+    button { padding: .65rem 1.1rem; border: 0; border-radius: 6px; font: inherit; font-weight: 600; cursor: pointer; }
+    #start { background: #22c55e; color: #081c0f; }
+    #stop { background: #ef4444; color: #fff; }
+    #meta { margin: .75rem 0; color: #9aa4b2; font-size: .92rem; }
+    pre { background: #1a1e25; border: 1px solid #2e3542; border-radius: 6px; padding: .75rem; overflow-x: auto; font-size: .82rem; }
+  </style>
 </head>
 <body>
-<h2>STK Push Batch Sender (4s interval)</h2>
-<div class="row">
-  <div><label for="amount">Amount (KES)</label><input id="amount" type="number" min="1" value="100"></div>
-  <div><label for="email">Email (optional if set in Render)</label><input id="email" type="email" placeholder="your@email.com"></div>
-</div>
-<label for="phones">Phone numbers (one per line, or comma/space separated)</label>
-<textarea id="phones" placeholder="0712345678&#10;254722000111&#10;+254110222333"></textarea>
-<div class="actions">
-  <button id="startBtn" type="button">Start Queue</button>
-  <button id="stopBtn" class="stop" type="button">Stop</button>
-</div>
-<div class="stats">
-  <div class="card"><small>State</small><b id="runState">Idle</b></div>
-  <div class="card"><small>Progress</small><b id="progress">0 / 0</b></div>
-  <div class="card"><small>OK / Failed</small><b id="counts">0 / 0</b></div>
-  <div class="card"><small>Current phone</small><b id="currentPhone" class="mono">-</b></div>
-</div>
-<div class="bar"><i id="barFill"></i></div>
-<div class="meta-row">
-  <div class="card"><small>Last transaction ID</small><b id="lastTxId" class="mono">-</b></div>
-  <div class="card"><small>Latest query status</small><b id="lastQueryStatus" class="mono">-</b></div>
-</div>
-<label>Latest query response</label>
-<pre id="queryResponse" class="mono">No query response yet</pre>
-<label>Raw status</label>
-<pre id="status" class="mono">Idle</pre>
-<script>
-const statusEl = document.getElementById('status');
-const queryEl = document.getElementById('queryResponse');
-let polling = false;
-function render(d) {
-  const total = Number(d.total || 0);
-  const processed = Number(d.processed || 0);
-  const pct = total ? Math.round((processed / total) * 100) : 0;
-  document.getElementById('runState').textContent = d.running ? (d.stopRequested ? 'Stopping' : 'Running') : 'Idle';
-  document.getElementById('progress').textContent = `${processed} / ${total} (${pct}%)`;
-  document.getElementById('counts').textContent = `${d.succeeded || 0} / ${d.failed || 0}`;
-  document.getElementById('currentPhone').textContent = d.currentPhone || '-';
-  document.getElementById('lastTxId').textContent = d.lastTransactionId || '-';
-  document.getElementById('lastQueryStatus').textContent = d.lastQueryStatus || '-';
-  document.getElementById('barFill').style.width = `${pct}%`;
-  queryEl.textContent = d.lastQueryResponse ? JSON.stringify(d.lastQueryResponse, null, 2) : 'No query response yet';
-  statusEl.textContent = JSON.stringify(d, null, 2);
-}
-async function refresh() {
-  if (polling) return;
-  polling = true;
-  try {
-    const r = await fetch('/api/status');
-    render(await r.json());
-  } catch (e) { statusEl.textContent = 'Status error: ' + e.message; }
-  finally { polling = false; }
-}
-document.getElementById('startBtn').onclick = async () => {
-  const r = await fetch('/api/start', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      amount: document.getElementById('amount').value,
-      email: document.getElementById('email').value,
-      phones: document.getElementById('phones').value
-    })
-  });
-  statusEl.textContent = JSON.stringify(await r.json(), null, 2);
-  refresh();
-};
-document.getElementById('stopBtn').onclick = async () => {
-  const r = await fetch('/api/stop', { method: 'POST' });
-  statusEl.textContent = JSON.stringify(await r.json(), null, 2);
-  refresh();
-};
-refresh();
-setInterval(refresh, 2000);
-</script>
+  <h2>Bosmi STK Queue</h2>
+  <label for="phones">Numbers (one per line, or comma-separated — accepts 07..., 01..., 254...)</label>
+  <textarea id="phones" placeholder="0712345678&#10;254722000111"></textarea>
+
+  <div class="row">
+    <div>
+      <label for="amount">Amount (KES)</label>
+      <input id="amount" type="number" min="1" step="1" value="100" />
+    </div>
+    <button id="start" type="button">Start (4s gap)</button>
+    <button id="stop" type="button">Stop</button>
+  </div>
+
+  <div id="meta">Idle</div>
+  <pre id="feed">No requests yet.</pre>
+
+  <script>
+    const phonesEl = document.getElementById("phones");
+    const amountEl = document.getElementById("amount");
+    const metaEl = document.getElementById("meta");
+    const feedEl = document.getElementById("feed");
+
+    document.getElementById("start").addEventListener("click", async () => {
+      const res = await fetch("/api/enqueue", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ phones: phonesEl.value, amount: amountEl.value }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        metaEl.textContent = data.error || "Request rejected";
+        return;
+      }
+      const bad = data.invalid?.length ? ` | skipped invalid: ${data.invalid.join(", ")}` : "";
+      metaEl.textContent = `Queued ${data.accepted} (${data.intervalMs / 1000}s gap)${bad}`;
+      refresh();
+    });
+
+    document.getElementById("stop").addEventListener("click", async () => {
+      await fetch("/api/stop", { method: "POST" });
+      refresh();
+    });
+
+    async function refresh() {
+      try {
+        const res = await fetch("/api/status");
+        const s = await res.json();
+        metaEl.textContent =
+          `Batch #${s.batchId ?? "-"} | ${s.running ? "RUNNING" : "IDLE"} | ` +
+          `done ${s.done}/${s.total} | ok ${s.ok} | fail ${s.failed} | queued ${s.queued}`;
+        feedEl.textContent = s.recent.length
+          ? s.recent.map((r) => `[${r.index}/${r.total}] ${r.phone} KES ${r.amount} -> ${r.status} ${r.body}`).join("\n")
+          : "No requests yet.";
+      } catch {
+        metaEl.textContent = "Status check failed";
+      }
+    }
+
+    refresh();
+    setInterval(refresh, 2000);
+  </script>
 </body>
 </html>
