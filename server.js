@@ -9,6 +9,7 @@ app.use(express.static(path.join(__dirname, "public")));
 
 const BOSMI_URL = "https://api.bosmi.org/bsmpay/stkpushquery/v3/processrequest";
 const INTERVAL_MS = Number(process.env.INTERVAL_MS || 4000);
+const PHONE_FORMAT = (process.env.PHONE_FORMAT || "local").toLowerCase();
 
 function normalizeLocalPhone(raw) {
   const digits = String(raw || "").replace(/\D/g, "");
@@ -16,6 +17,11 @@ function normalizeLocalPhone(raw) {
   if (/^[17]\d{8}$/.test(digits)) return `0${digits}`;
   if (/^0[17]\d{8}$/.test(digits)) return digits;
   return null;
+}
+
+function formatBosmiPhone(local07) {
+  if (PHONE_FORMAT === "intl") return `254${local07.slice(1)}`;
+  return local07;
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -68,23 +74,39 @@ async function processQueue() {
       continue;
     }
 
+    const payload = {
+      api_key,
+      username,
+      email,
+      phone: formatBosmiPhone(job.phone),
+      amount: job.amount,
+    };
+
     console.log(
-      `[batch:${job.batchId}] [${job.index}/${job.total}] SEND phone=${job.phone} amount=${job.amount}`
+      `[batch:${job.batchId}] [${job.index}/${job.total}] SEND phone=${payload.phone} amount=${payload.amount}`
+    );
+    console.log(
+      `[bosmi:debug] keys=${Object.keys(payload).join(",")} ` +
+      `keyLen=${api_key.length} userLen=${username.length} emailLen=${email.length} ` +
+      `phone=${payload.phone} amount=${payload.amount} (${typeof payload.amount})`
     );
 
     try {
       const upstream = await fetch(BOSMI_URL, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          api_key,
-          username,
-          email,
-          phone: job.phone,
-          amount: job.amount,
-        }),
+        redirect: "manual",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+          "User-Agent": "curl/8.5.0",
+        },
+        body: JSON.stringify(payload),
         signal: AbortSignal.timeout(20000),
       });
+
+      console.log(
+        `[bosmi:meta] status=${upstream.status} location=${upstream.headers.get("location") || "none"}`
+      );
 
       const raw = (await upstream.text()).replace(/\s+/g, " ").trim();
       let parsed = null;
@@ -98,16 +120,16 @@ async function processQueue() {
       else state.failed++;
 
       console.log(
-        `[batch:${job.batchId}] [${job.index}/${job.total}] ${ok ? "OK" : "ERR"} status=${upstream.status} phone=${job.phone} body=${raw.slice(0, 300)}`
+        `[batch:${job.batchId}] [${job.index}/${job.total}] ${ok ? "OK" : "ERR"} status=${upstream.status} phone=${payload.phone} body=${raw.slice(0, 300)}`
       );
-      pushRecent({ ...job, status: upstream.status, ok, body: raw.slice(0, 200) });
+      pushRecent({ ...job, phone: payload.phone, status: upstream.status, ok, body: raw.slice(0, 200) });
     } catch (err) {
       state.done++;
       state.failed++;
       console.error(
-        `[batch:${job.batchId}] [${job.index}/${job.total}] NET_ERR phone=${job.phone} msg=${err.message}`
+        `[batch:${job.batchId}] [${job.index}/${job.total}] NET_ERR phone=${payload.phone} msg=${err.message}`
       );
-      pushRecent({ ...job, status: 0, ok: false, body: err.message });
+      pushRecent({ ...job, phone: payload.phone, status: 0, ok: false, body: err.message });
     }
 
     if (queue.length > 0 && !stopRequested) {
@@ -128,7 +150,7 @@ app.get("/health", (_req, res) => {
 });
 
 app.get("/api/status", (_req, res) => {
-  res.json({ ...state, queued: queue.length, intervalMs: INTERVAL_MS });
+  res.json({ ...state, queued: queue.length, intervalMs: INTERVAL_MS, phoneFormat: PHONE_FORMAT });
 });
 
 app.post("/api/stop", (_req, res) => {
@@ -187,7 +209,7 @@ app.post("/api/enqueue", (req, res) => {
   for (const item of queue) item.total = state.total;
 
   console.log(
-    `[batch:${state.batchId}] ENQUEUED count=${valid.length} invalid=${invalid.length} amount=${amount} interval=${INTERVAL_MS}ms`
+    `[batch:${state.batchId}] ENQUEUED count=${valid.length} invalid=${invalid.length} amount=${amount} interval=${INTERVAL_MS}ms phoneFormat=${PHONE_FORMAT}`
   );
 
   processQueue();
@@ -198,10 +220,13 @@ app.post("/api/enqueue", (req, res) => {
     invalid,
     queued: queue.length,
     intervalMs: INTERVAL_MS,
+    phoneFormat: PHONE_FORMAT,
   });
 });
 
 const port = process.env.PORT || 3000;
 app.listen(port, "0.0.0.0", () => {
-  console.log(`bosmi-stk-bot listening on :${port} interval=${INTERVAL_MS}ms single_key=${Boolean(process.env.BOSMI_API_KEY?.trim())}`);
+  console.log(
+    `bosmi-stk-bot listening on :${port} interval=${INTERVAL_MS}ms phoneFormat=${PHONE_FORMAT} single_key=${Boolean(process.env.BOSMI_API_KEY?.trim())}`
+  );
 });
