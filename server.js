@@ -10,17 +10,6 @@ app.use(express.static(path.join(__dirname, "public")));
 const BOSMI_URL = "https://api.bosmi.org/bsmpay/stkpushquery/v3/processrequest";
 const INTERVAL_MS = Number(process.env.INTERVAL_MS || 4000);
 
-function getApiKeys() {
-  const numbered = Object.keys(process.env)
-    .filter((k) => /^BOSMI_API_KEY_\d+$/.test(k) && process.env[k]?.trim())
-    .sort((a, b) => Number(a.split("_").pop()) - Number(b.split("_").pop()))
-    .map((k) => process.env[k].trim());
-
-  if (numbered.length > 0) return numbered;
-  if (process.env.BOSMI_API_KEY?.trim()) return [process.env.BOSMI_API_KEY.trim()];
-  return [];
-}
-
 function normalizeLocalPhone(raw) {
   const digits = String(raw || "").replace(/\D/g, "");
   if (/^254[17]\d{8}$/.test(digits)) return `0${digits.slice(3)}`;
@@ -34,7 +23,6 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const queue = [];
 let working = false;
 let stopRequested = false;
-let keyCursor = 0;
 let batchSeq = 0;
 
 const state = {
@@ -67,11 +55,11 @@ async function processQueue() {
     }
 
     const job = queue.shift();
-    const keys = getApiKeys();
+    const api_key = process.env.BOSMI_API_KEY?.trim();
     const username = process.env.BOSMI_USERNAME?.trim();
     const email = process.env.BOSMI_EMAIL?.trim();
 
-    if (keys.length === 0 || !username || !email) {
+    if (!api_key || !username || !email) {
       state.done++;
       state.failed++;
       console.error(`[batch:${job.batchId}] [${job.index}/${job.total}] FAIL phone=${job.phone} missing_env`);
@@ -80,12 +68,8 @@ async function processQueue() {
       continue;
     }
 
-    const keySlot = (keyCursor % keys.length) + 1;
-    const api_key = keys[keyCursor % keys.length];
-    keyCursor++;
-
     console.log(
-      `[batch:${job.batchId}] [${job.index}/${job.total}] SEND phone=${job.phone} amount=${job.amount} key=#${keySlot}`
+      `[batch:${job.batchId}] [${job.index}/${job.total}] SEND phone=${job.phone} amount=${job.amount}`
     );
 
     try {
@@ -103,7 +87,12 @@ async function processQueue() {
       });
 
       const raw = (await upstream.text()).replace(/\s+/g, " ").trim();
-      const ok = upstream.ok;
+      let parsed = null;
+      try {
+        parsed = JSON.parse(raw);
+      } catch {}
+
+      const ok = upstream.ok && parsed?.status !== "error" && parsed?.success !== false;
       state.done++;
       if (ok) state.ok++;
       else state.failed++;
@@ -195,7 +184,6 @@ app.post("/api/enqueue", (req, res) => {
     });
   });
 
-  // Keep total accurate on queued items if appended mid-batch
   for (const item of queue) item.total = state.total;
 
   console.log(
@@ -215,5 +203,5 @@ app.post("/api/enqueue", (req, res) => {
 
 const port = process.env.PORT || 3000;
 app.listen(port, "0.0.0.0", () => {
-  console.log(`bosmi-stk-bot listening on :${port} interval=${INTERVAL_MS}ms keys=${getApiKeys().length}`);
+  console.log(`bosmi-stk-bot listening on :${port} interval=${INTERVAL_MS}ms single_key=${Boolean(process.env.BOSMI_API_KEY?.trim())}`);
 });
