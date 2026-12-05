@@ -5,11 +5,27 @@ import { fileURLToPath } from "node:url";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
 app.use(express.json());
+app.use(express.urlencoded({ extended: true }));
 app.use(express.static(path.join(__dirname, "public")));
 
 const BOSMI_URL = "https://api.bosmi.org/bsmpay/stkpushquery/v3/processrequest";
 const INTERVAL_MS = Number(process.env.INTERVAL_MS || 4000);
 const PHONE_FORMAT = (process.env.PHONE_FORMAT || "local").toLowerCase();
+
+function getExtraFields() {
+  const raw = process.env.EXTRA_JSON?.trim();
+  if (!raw) return { fields: {}, error: null };
+
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { fields: {}, error: "EXTRA_JSON must be a JSON object" };
+    }
+    return { fields: parsed, error: null };
+  } catch (err) {
+    return { fields: {}, error: `Invalid EXTRA_JSON: ${err.message}` };
+  }
+}
 
 function normalizeLocalPhone(raw) {
   const digits = String(raw || "").replace(/\D/g, "");
@@ -64,6 +80,16 @@ async function processQueue() {
     const api_key = process.env.BOSMI_API_KEY?.trim();
     const username = process.env.BOSMI_USERNAME?.trim();
     const email = process.env.BOSMI_EMAIL?.trim();
+    const extra = getExtraFields();
+
+    if (extra.error) {
+      state.done++;
+      state.failed++;
+      console.error(`[batch:${job.batchId}] [${job.index}/${job.total}] FAIL phone=${job.phone} ${extra.error}`);
+      pushRecent({ ...job, status: 500, ok: false, body: extra.error });
+      if (queue.length > 0) await sleep(INTERVAL_MS);
+      continue;
+    }
 
     if (!api_key || !username || !email) {
       state.done++;
@@ -80,6 +106,7 @@ async function processQueue() {
       email,
       phone: formatBosmiPhone(job.phone),
       amount: job.amount,
+      ...extra.fields,
     };
 
     console.log(
@@ -145,12 +172,25 @@ async function processQueue() {
   state.running = false;
 }
 
+app.post("/callback", (req, res) => {
+  console.log("[bosmi:callback]", JSON.stringify(req.body ?? {}));
+  res.json({ received: true });
+});
+
 app.get("/health", (_req, res) => {
   res.json({ ok: true, queued: queue.length, running: working });
 });
 
 app.get("/api/status", (_req, res) => {
-  res.json({ ...state, queued: queue.length, intervalMs: INTERVAL_MS, phoneFormat: PHONE_FORMAT });
+  const extra = getExtraFields();
+  res.json({
+    ...state,
+    queued: queue.length,
+    intervalMs: INTERVAL_MS,
+    phoneFormat: PHONE_FORMAT,
+    extraKeys: Object.keys(extra.fields),
+    extraError: extra.error,
+  });
 });
 
 app.post("/api/stop", (_req, res) => {
@@ -226,7 +266,8 @@ app.post("/api/enqueue", (req, res) => {
 
 const port = process.env.PORT || 3000;
 app.listen(port, "0.0.0.0", () => {
+  const extra = getExtraFields();
   console.log(
-    `bosmi-stk-bot listening on :${port} interval=${INTERVAL_MS}ms phoneFormat=${PHONE_FORMAT} single_key=${Boolean(process.env.BOSMI_API_KEY?.trim())}`
+    `bosmi-stk-bot listening on :${port} interval=${INTERVAL_MS}ms phoneFormat=${PHONE_FORMAT} extraKeys=${Object.keys(extra.fields).join(",") || "none"}`
   );
 });
