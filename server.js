@@ -60,17 +60,20 @@ function applyKeyAliases(basePayload, aliases) {
   return out;
 }
 
-function normalizeLocalPhone(raw) {
+// Converts 2547XXXXXXXX / 2541XXXXXXXX (and +254 / 2540...) into local 07XXXXXXXX / 01XXXXXXXX
+function toLocal07Or01(raw) {
   const digits = String(raw || "").replace(/\D/g, "");
   if (/^254[17]\d{8}$/.test(digits)) return `0${digits.slice(3)}`;
+  if (/^2540[17]\d{8}$/.test(digits)) return digits.slice(3);
   if (/^[17]\d{8}$/.test(digits)) return `0${digits}`;
   if (/^0[17]\d{8}$/.test(digits)) return digits;
   return null;
 }
 
-function formatBosmiPhone(local07) {
-  if (PHONE_FORMAT === "intl") return `254${local07.slice(1)}`;
-  return local07;
+function formatBosmiPhone(localPhone) {
+  if (!localPhone) return null;
+  if (PHONE_FORMAT === "intl") return `254${localPhone.slice(1)}`;
+  return localPhone;
 }
 
 function buildMultipartForm(fields) {
@@ -145,8 +148,8 @@ async function processQueue() {
     if (cfgError) {
       state.done++;
       state.failed++;
-      console.error(`[batch:${job.batchId}] [${job.index}/${job.total}] FAIL phone=${job.phone} ${cfgError}`);
-      pushRecent({ ...job, status: 500, ok: false, body: cfgError });
+      console.error(`[batch:${job.batchId}] [${job.index}/${job.total}] FAIL phone=${job.localPhone} ${cfgError}`);
+      pushRecent({ ...job, phone: job.localPhone, status: 500, ok: false, body: cfgError });
       if (queue.length > 0) await sleep(INTERVAL_MS);
       continue;
     }
@@ -155,13 +158,20 @@ async function processQueue() {
       state.done++;
       state.failed++;
       console.error(
-        `[batch:${job.batchId}] [${job.index}/${job.total}] FAIL phone=${job.phone} missing BOSMI_API_KEY or BOSMI_EMAIL`
+        `[batch:${job.batchId}] [${job.index}/${job.total}] FAIL phone=${job.localPhone} missing BOSMI_API_KEY or BOSMI_EMAIL`
       );
-      pushRecent({ ...job, status: 500, ok: false, body: "Missing BOSMI_API_KEY or BOSMI_EMAIL" });
+      pushRecent({
+        ...job,
+        phone: job.localPhone,
+        status: 500,
+        ok: false,
+        body: "Missing BOSMI_API_KEY or BOSMI_EMAIL",
+      });
       if (queue.length > 0) await sleep(INTERVAL_MS);
       continue;
     }
 
+    const outboundPhone = formatBosmiPhone(job.localPhone);
     const rawFields = {
       apikey: apiKey,
       appName,
@@ -169,7 +179,7 @@ async function processQueue() {
       status: appStatus,
       successURL,
       failURL,
-      phone: formatBosmiPhone(job.phone),
+      phone: outboundPhone,
       amount: String(job.amount),
       ...extra.fields,
     };
@@ -185,7 +195,7 @@ async function processQueue() {
     const { form, approxBytes } = buildMultipartForm(finalFields);
 
     console.log(
-      `[batch:${job.batchId}] [${job.index}/${job.total}] SEND url=${BOSMI_URL} phone=${finalFields.phone ?? job.phone} amount=${finalFields.amount ?? job.amount} app=${finalFields.appName || appName}`
+      `[batch:${job.batchId}] [${job.index}/${job.total}] SEND local=${job.localPhone} outbound=${finalFields.phone ?? outboundPhone} amount=${finalFields.amount ?? job.amount} app=${finalFields.appName || appName}`
     );
     console.log(
       `[bosmi:debug] keys=${Object.keys(finalFields).join(",")} approxBytes=${approxBytes} ` +
@@ -220,11 +230,12 @@ async function processQueue() {
       else state.failed++;
 
       console.log(
-        `[batch:${job.batchId}] [${job.index}/${job.total}] ${ok ? "OK" : "ERR"} status=${upstream.status} phone=${finalFields.phone ?? job.phone} body=${raw.slice(0, 300)}`
+        `[batch:${job.batchId}] [${job.index}/${job.total}] ${ok ? "OK" : "ERR"} status=${upstream.status} local=${job.localPhone} outbound=${finalFields.phone ?? outboundPhone} body=${raw.slice(0, 300)}`
       );
       pushRecent({
         ...job,
-        phone: finalFields.phone ?? job.phone,
+        phone: finalFields.phone ?? outboundPhone,
+        localPhone: job.localPhone,
         status: upstream.status,
         ok,
         body: raw.slice(0, 200),
@@ -233,11 +244,12 @@ async function processQueue() {
       state.done++;
       state.failed++;
       console.error(
-        `[batch:${job.batchId}] [${job.index}/${job.total}] NET_ERR phone=${finalFields.phone ?? job.phone} msg=${err.message}`
+        `[batch:${job.batchId}] [${job.index}/${job.total}] NET_ERR local=${job.localPhone} outbound=${outboundPhone} msg=${err.message}`
       );
       pushRecent({
         ...job,
-        phone: finalFields.phone ?? job.phone,
+        phone: outboundPhone,
+        localPhone: job.localPhone,
         status: 0,
         ok: false,
         body: err.message,
@@ -306,17 +318,17 @@ app.post("/api/enqueue", (req, res) => {
     return res.status(400).json({ error: "amount must be a positive integer" });
   }
 
-  const valid = [];
+  const normalizedPhones = [];
   const invalid = [];
   for (const item of rawList) {
     const trimmed = String(item || "").trim();
     if (!trimmed) continue;
-    const normalized = normalizeLocalPhone(trimmed);
-    if (normalized) valid.push(normalized);
+    const local07Or01 = toLocal07Or01(trimmed);
+    if (local07Or01) normalizedPhones.push(local07Or01);
     else invalid.push(trimmed);
   }
 
-  if (valid.length === 0) {
+  if (normalizedPhones.length === 0) {
     return res.status(400).json({ error: "No valid numbers found", invalid });
   }
 
@@ -332,12 +344,12 @@ app.post("/api/enqueue", (req, res) => {
   }
 
   const startIndex = state.total;
-  state.total += valid.length;
+  state.total += normalizedPhones.length;
 
-  valid.forEach((phone, i) => {
+  normalizedPhones.forEach((localPhone, i) => {
     const seqNum = startIndex + i + 1;
     const resolvedRef = rawRef
-      ? rawRef.replace(/\{i\}/g, String(seqNum)).replace(/\{phone\}/g, phone)
+      ? rawRef.replace(/\{i\}/g, String(seqNum)).replace(/\{phone\}/g, localPhone)
       : extra.fields?.reference || "";
     const resolvedCb = rawCb || defaultCallback;
 
@@ -345,7 +357,8 @@ app.post("/api/enqueue", (req, res) => {
       batchId: state.batchId,
       index: seqNum,
       total: state.total,
-      phone,
+      localPhone,
+      phone: localPhone,
       amount,
       reference: resolvedRef,
       callbackUrl: resolvedCb,
@@ -355,14 +368,15 @@ app.post("/api/enqueue", (req, res) => {
   for (const item of queue) item.total = state.total;
 
   console.log(
-    `[batch:${state.batchId}] ENQUEUED count=${valid.length} invalid=${invalid.length} amount=${amount} interval=${INTERVAL_MS}ms phoneFormat=${PHONE_FORMAT}`
+    `[batch:${state.batchId}] ENQUEUED count=${normalizedPhones.length} invalid=${invalid.length} sampleLocal=${normalizedPhones[0]} amount=${amount} interval=${INTERVAL_MS}ms phoneFormat=${PHONE_FORMAT}`
   );
 
   processQueue();
 
   return res.status(202).json({
     batchId: state.batchId,
-    accepted: valid.length,
+    accepted: normalizedPhones.length,
+    normalizedPhones,
     invalid,
     queued: queue.length,
     intervalMs: INTERVAL_MS,
