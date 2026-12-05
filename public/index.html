@@ -7,14 +7,16 @@
   <style>
     :root { color-scheme: dark; font-family: system-ui, sans-serif; }
     body { max-width: 680px; margin: 2rem auto; padding: 0 1rem; background: #111317; color: #e8ecf1; }
+    label { display: block; margin-top: .65rem; margin-bottom: .25rem; font-size: .9rem; color: #cbd5e1; }
     textarea, input { width: 100%; box-sizing: border-box; background: #1a1e25; color: #fff; border: 1px solid #2e3542; border-radius: 6px; padding: .65rem; font: inherit; }
-    textarea { min-height: 160px; font-family: ui-monospace, monospace; }
-    .row { display: flex; gap: .75rem; align-items: end; margin: .75rem 0 1rem; }
-    .row > div { flex: 1; }
+    textarea { min-height: 150px; font-family: ui-monospace, monospace; }
+    .row { display: flex; gap: .75rem; align-items: end; margin: .75rem 0 1rem; flex-wrap: wrap; }
+    .row > div { flex: 1; min-width: 160px; }
     button { padding: .65rem 1.1rem; border: 0; border-radius: 6px; font: inherit; font-weight: 600; cursor: pointer; }
     #start { background: #22c55e; color: #081c0f; }
     #stop { background: #ef4444; color: #fff; }
     #meta { margin: .75rem 0; color: #9aa4b2; font-size: .92rem; }
+    .hint { color: #7c8798; font-size: .8rem; margin-top: .2rem; }
     pre { background: #1a1e25; border: 1px solid #2e3542; border-radius: 6px; padding: .75rem; overflow-x: auto; font-size: .82rem; }
   </style>
 </head>
@@ -28,6 +30,19 @@
       <label for="amount">Amount (KES)</label>
       <input id="amount" type="number" min="1" step="1" value="100" />
     </div>
+    <div>
+      <label for="reference">Reference (optional)</label>
+      <input id="reference" type="text" placeholder="TEST{i} or ORDER001" />
+      <div class="hint">Supports {i} and {phone}; blank uses EXTRA_JSON</div>
+    </div>
+  </div>
+
+  <div>
+    <label for="callback_url">Callback URL (optional)</label>
+    <input id="callback_url" type="url" placeholder="Leave blank to use EXTRA_JSON or /callback" />
+  </div>
+
+  <div class="row">
     <button id="start" type="button">Start (4s gap)</button>
     <button id="stop" type="button">Stop</button>
   </div>
@@ -38,6 +53,8 @@
   <script>
     const phonesEl = document.getElementById("phones");
     const amountEl = document.getElementById("amount");
+    const refEl = document.getElementById("reference");
+    const cbEl = document.getElementById("callback_url");
     const metaEl = document.getElementById("meta");
     const feedEl = document.getElementById("feed");
 
@@ -45,7 +62,12 @@
       const res = await fetch("/api/enqueue", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ phones: phonesEl.value, amount: amountEl.value }),
+        body: JSON.stringify({
+          phones: phonesEl.value,
+          amount: amountEl.value,
+          reference: refEl.value,
+          callback_url: cbEl.value,
+        }),
       });
       const data = await res.json();
       if (!res.ok) {
