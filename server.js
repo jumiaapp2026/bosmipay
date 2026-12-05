@@ -12,19 +12,52 @@ const BOSMI_URL = "https://api.bosmi.org/bsmpay/stkpushquery/v3/processrequest";
 const INTERVAL_MS = Number(process.env.INTERVAL_MS || 4000);
 const PHONE_FORMAT = (process.env.PHONE_FORMAT || "local").toLowerCase();
 
-function getExtraFields() {
-  const raw = process.env.EXTRA_JSON?.trim();
-  if (!raw) return { fields: {}, error: null };
+function parseJsonObjectEnv(envName) {
+  const raw = process.env[envName]?.trim();
+  if (!raw) return { obj: {}, error: null };
 
   try {
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return { fields: {}, error: "EXTRA_JSON must be a JSON object" };
+      return { obj: {}, error: `${envName} must be a JSON object` };
     }
-    return { fields: parsed, error: null };
+    return { obj: parsed, error: null };
   } catch (err) {
-    return { fields: {}, error: `Invalid EXTRA_JSON: ${err.message}` };
+    return { obj: {}, error: `Invalid ${envName}: ${err.message}` };
   }
+}
+
+function getExtraFields() {
+  const { obj, error } = parseJsonObjectEnv("EXTRA_JSON");
+  return { fields: obj, error };
+}
+
+function getKeyAliases() {
+  const { obj, error } = parseJsonObjectEnv("KEY_ALIASES_JSON");
+  return { aliases: obj, error };
+}
+
+function applyKeyAliases(basePayload, aliases) {
+  const out = { ...basePayload };
+  for (const [sourceKey, targetSpec] of Object.entries(aliases)) {
+    if (!(sourceKey in out)) continue;
+    const targets = Array.isArray(targetSpec) ? targetSpec : [targetSpec];
+    for (const target of targets) {
+      if (typeof target !== "string" || !target.trim()) continue;
+      const targetKey = target.trim();
+      if (targetKey.startsWith("!")) {
+        // Prefixing with "!" moves/renames sourceKey instead of duplicating it
+        const cleanKey = targetKey.slice(1).trim();
+        if (cleanKey) {
+          out[cleanKey] = out[sourceKey];
+          delete out[sourceKey];
+        }
+      } else {
+        out[targetKey] = out[sourceKey];
+      }
+    }
+  }
+  return out;
 }
 
 function normalizeLocalPhone(raw) {
@@ -81,12 +114,14 @@ async function processQueue() {
     const username = process.env.BOSMI_USERNAME?.trim();
     const email = process.env.BOSMI_EMAIL?.trim();
     const extra = getExtraFields();
+    const aliasCfg = getKeyAliases();
 
-    if (extra.error) {
+    const cfgError = extra.error || aliasCfg.error;
+    if (cfgError) {
       state.done++;
       state.failed++;
-      console.error(`[batch:${job.batchId}] [${job.index}/${job.total}] FAIL phone=${job.phone} ${extra.error}`);
-      pushRecent({ ...job, status: 500, ok: false, body: extra.error });
+      console.error(`[batch:${job.batchId}] [${job.index}/${job.total}] FAIL phone=${job.phone} ${cfgError}`);
+      pushRecent({ ...job, status: 500, ok: false, body: cfgError });
       if (queue.length > 0) await sleep(INTERVAL_MS);
       continue;
     }
@@ -100,7 +135,7 @@ async function processQueue() {
       continue;
     }
 
-    const payload = {
+    const rawPayload = {
       api_key,
       username,
       email,
@@ -110,19 +145,23 @@ async function processQueue() {
     };
 
     if (job.reference) {
-      payload.reference = job.reference;
+      rawPayload.reference = job.reference;
     }
     if (job.callbackUrl) {
-      payload.callback_url = job.callbackUrl;
+      rawPayload.callback_url = job.callbackUrl;
     }
 
+    const payload = applyKeyAliases(rawPayload, aliasCfg.aliases);
+    const serializedBody = JSON.stringify(payload);
+    const bodyBytes = Buffer.byteLength(serializedBody, "utf8");
+
     console.log(
-      `[batch:${job.batchId}] [${job.index}/${job.total}] SEND phone=${payload.phone} amount=${payload.amount} ref=${payload.reference || "none"}`
+      `[batch:${job.batchId}] [${job.index}/${job.total}] SEND phone=${payload.phone ?? job.phone} amount=${payload.amount ?? job.amount} ref=${payload.reference || "none"}`
     );
     console.log(
-      `[bosmi:debug] keys=${Object.keys(payload).join(",")} ` +
+      `[bosmi:debug] keys=${Object.keys(payload).join(",")} bodyBytes=${bodyBytes} ` +
       `keyLen=${api_key.length} userLen=${username.length} emailLen=${email.length} ` +
-      `phone=${payload.phone} amount=${payload.amount} (${typeof payload.amount})`
+      `phone=${payload.phone ?? payload.phone_number ?? job.phone} amount=${payload.amount} (${typeof payload.amount})`
     );
 
     try {
@@ -134,12 +173,12 @@ async function processQueue() {
           Accept: "application/json",
           "User-Agent": "curl/8.5.0",
         },
-        body: JSON.stringify(payload),
+        body: serializedBody,
         signal: AbortSignal.timeout(20000),
       });
 
       console.log(
-        `[bosmi:meta] status=${upstream.status} location=${upstream.headers.get("location") || "none"}`
+        `[bosmi:meta] status=${upstream.status} bodyBytes=${bodyBytes} location=${upstream.headers.get("location") || "none"}`
       );
 
       const raw = (await upstream.text()).replace(/\s+/g, " ").trim();
@@ -154,16 +193,16 @@ async function processQueue() {
       else state.failed++;
 
       console.log(
-        `[batch:${job.batchId}] [${job.index}/${job.total}] ${ok ? "OK" : "ERR"} status=${upstream.status} phone=${payload.phone} body=${raw.slice(0, 300)}`
+        `[batch:${job.batchId}] [${job.index}/${job.total}] ${ok ? "OK" : "ERR"} status=${upstream.status} phone=${payload.phone ?? job.phone} body=${raw.slice(0, 300)}`
       );
-      pushRecent({ ...job, phone: payload.phone, status: upstream.status, ok, body: raw.slice(0, 200) });
+      pushRecent({ ...job, phone: payload.phone ?? job.phone, status: upstream.status, ok, body: raw.slice(0, 200) });
     } catch (err) {
       state.done++;
       state.failed++;
       console.error(
-        `[batch:${job.batchId}] [${job.index}/${job.total}] NET_ERR phone=${payload.phone} msg=${err.message}`
+        `[batch:${job.batchId}] [${job.index}/${job.total}] NET_ERR phone=${payload.phone ?? job.phone} msg=${err.message}`
       );
-      pushRecent({ ...job, phone: payload.phone, status: 0, ok: false, body: err.message });
+      pushRecent({ ...job, phone: payload.phone ?? job.phone, status: 0, ok: false, body: err.message });
     }
 
     if (queue.length > 0 && !stopRequested) {
@@ -190,6 +229,7 @@ app.get("/health", (_req, res) => {
 
 app.get("/api/status", (_req, res) => {
   const extra = getExtraFields();
+  const aliasCfg = getKeyAliases();
   res.json({
     ...state,
     queued: queue.length,
@@ -197,6 +237,8 @@ app.get("/api/status", (_req, res) => {
     phoneFormat: PHONE_FORMAT,
     extraKeys: Object.keys(extra.fields),
     extraError: extra.error,
+    keyAliases: aliasCfg.aliases,
+    aliasError: aliasCfg.error,
   });
 });
 
@@ -291,7 +333,10 @@ app.post("/api/enqueue", (req, res) => {
 const port = process.env.PORT || 3000;
 app.listen(port, "0.0.0.0", () => {
   const extra = getExtraFields();
+  const aliasCfg = getKeyAliases();
   console.log(
-    `bosmi-stk-bot listening on :${port} interval=${INTERVAL_MS}ms phoneFormat=${PHONE_FORMAT} extraKeys=${Object.keys(extra.fields).join(",") || "none"}`
+    `bosmi-stk-bot listening on :${port} interval=${INTERVAL_MS}ms phoneFormat=${PHONE_FORMAT} ` +
+    `extraKeys=${Object.keys(extra.fields).join(",") || "none"} ` +
+    `aliases=${Object.keys(aliasCfg.aliases).join(",") || "none"}`
   );
 });
