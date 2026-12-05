@@ -8,7 +8,8 @@ app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 app.use(express.static(path.join(__dirname, "public")));
 
-const BOSMI_URL = "https://api.bosmi.org/bsmpay/stkpushquery/v3/processrequest";
+const BOSMI_URL =
+  process.env.BOSMI_URL?.trim() || "https://pay.bosmi.org/api/apps/initiate/v1/stkpush";
 const INTERVAL_MS = Number(process.env.INTERVAL_MS || 4000);
 const PHONE_FORMAT = (process.env.PHONE_FORMAT || "local").toLowerCase();
 
@@ -46,7 +47,6 @@ function applyKeyAliases(basePayload, aliases) {
       if (typeof target !== "string" || !target.trim()) continue;
       const targetKey = target.trim();
       if (targetKey.startsWith("!")) {
-        // Prefixing with "!" moves/renames sourceKey instead of duplicating it
         const cleanKey = targetKey.slice(1).trim();
         if (cleanKey) {
           out[cleanKey] = out[sourceKey];
@@ -71,6 +71,28 @@ function normalizeLocalPhone(raw) {
 function formatBosmiPhone(local07) {
   if (PHONE_FORMAT === "intl") return `254${local07.slice(1)}`;
   return local07;
+}
+
+function buildMultipartForm(fields) {
+  const form = new FormData();
+  let approxBytes = 0;
+
+  for (const [key, val] of Object.entries(fields)) {
+    if (val === undefined || val === null) continue;
+    const strVal = typeof val === "object" ? JSON.stringify(val) : String(val);
+    form.append(key, strVal);
+    approxBytes += Buffer.byteLength(key, "utf8") + Buffer.byteLength(strVal, "utf8") + 64;
+  }
+
+  return { form, approxBytes };
+}
+
+function isUpstreamSuccess(httpStatus, parsed) {
+  if (httpStatus < 200 || httpStatus >= 300) return false;
+  if (!parsed || typeof parsed !== "object") return true;
+  if (parsed.status === "error" || parsed.success === false) return false;
+  if (parsed.status === "0" || parsed.status === 0 || parsed.success === true) return true;
+  return true;
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -110,9 +132,12 @@ async function processQueue() {
     }
 
     const job = queue.shift();
-    const api_key = process.env.BOSMI_API_KEY?.trim();
-    const username = process.env.BOSMI_USERNAME?.trim();
+    const apiKey = process.env.BOSMI_API_KEY?.trim();
     const email = process.env.BOSMI_EMAIL?.trim();
+    const appName = process.env.BOSMI_APP_NAME?.trim() || "MULTICH0ICE";
+    const appStatus = String(process.env.BOSMI_APP_STATUS?.trim() || "1");
+    const successURL = process.env.BOSMI_SUCCESS_URL?.trim() || "";
+    const failURL = process.env.BOSMI_FAIL_URL?.trim() || "";
     const extra = getExtraFields();
     const aliasCfg = getKeyAliases();
 
@@ -126,42 +151,45 @@ async function processQueue() {
       continue;
     }
 
-    if (!api_key || !username || !email) {
+    if (!apiKey || !email) {
       state.done++;
       state.failed++;
-      console.error(`[batch:${job.batchId}] [${job.index}/${job.total}] FAIL phone=${job.phone} missing_env`);
-      pushRecent({ ...job, status: 500, ok: false, body: "Missing BOSMI_* env vars" });
+      console.error(
+        `[batch:${job.batchId}] [${job.index}/${job.total}] FAIL phone=${job.phone} missing BOSMI_API_KEY or BOSMI_EMAIL`
+      );
+      pushRecent({ ...job, status: 500, ok: false, body: "Missing BOSMI_API_KEY or BOSMI_EMAIL" });
       if (queue.length > 0) await sleep(INTERVAL_MS);
       continue;
     }
 
-    const rawPayload = {
-      api_key,
-      username,
+    const rawFields = {
+      apikey: apiKey,
+      appName,
       email,
+      status: appStatus,
+      successURL,
+      failURL,
       phone: formatBosmiPhone(job.phone),
-      amount: job.amount,
+      amount: String(job.amount),
       ...extra.fields,
     };
 
     if (job.reference) {
-      rawPayload.reference = job.reference;
+      rawFields.reference = job.reference;
     }
     if (job.callbackUrl) {
-      rawPayload.callback_url = job.callbackUrl;
+      rawFields.callback_url = job.callbackUrl;
     }
 
-    const payload = applyKeyAliases(rawPayload, aliasCfg.aliases);
-    const serializedBody = JSON.stringify(payload);
-    const bodyBytes = Buffer.byteLength(serializedBody, "utf8");
+    const finalFields = applyKeyAliases(rawFields, aliasCfg.aliases);
+    const { form, approxBytes } = buildMultipartForm(finalFields);
 
     console.log(
-      `[batch:${job.batchId}] [${job.index}/${job.total}] SEND phone=${payload.phone ?? job.phone} amount=${payload.amount ?? job.amount} ref=${payload.reference || "none"}`
+      `[batch:${job.batchId}] [${job.index}/${job.total}] SEND url=${BOSMI_URL} phone=${finalFields.phone ?? job.phone} amount=${finalFields.amount ?? job.amount} app=${finalFields.appName || appName}`
     );
     console.log(
-      `[bosmi:debug] keys=${Object.keys(payload).join(",")} bodyBytes=${bodyBytes} ` +
-      `keyLen=${api_key.length} userLen=${username.length} emailLen=${email.length} ` +
-      `phone=${payload.phone ?? payload.phone_number ?? job.phone} amount=${payload.amount} (${typeof payload.amount})`
+      `[bosmi:debug] keys=${Object.keys(finalFields).join(",")} approxBytes=${approxBytes} ` +
+      `keyLen=${apiKey.length} emailLen=${email.length} appLen=${String(finalFields.appName || appName).length}`
     );
 
     try {
@@ -169,16 +197,15 @@ async function processQueue() {
         method: "POST",
         redirect: "manual",
         headers: {
-          "Content-Type": "application/json",
           Accept: "application/json",
           "User-Agent": "curl/8.5.0",
         },
-        body: serializedBody,
+        body: form,
         signal: AbortSignal.timeout(20000),
       });
 
       console.log(
-        `[bosmi:meta] status=${upstream.status} bodyBytes=${bodyBytes} location=${upstream.headers.get("location") || "none"}`
+        `[bosmi:meta] status=${upstream.status} location=${upstream.headers.get("location") || "none"}`
       );
 
       const raw = (await upstream.text()).replace(/\s+/g, " ").trim();
@@ -187,22 +214,34 @@ async function processQueue() {
         parsed = JSON.parse(raw);
       } catch {}
 
-      const ok = upstream.ok && parsed?.status !== "error" && parsed?.success !== false;
+      const ok = isUpstreamSuccess(upstream.status, parsed);
       state.done++;
       if (ok) state.ok++;
       else state.failed++;
 
       console.log(
-        `[batch:${job.batchId}] [${job.index}/${job.total}] ${ok ? "OK" : "ERR"} status=${upstream.status} phone=${payload.phone ?? job.phone} body=${raw.slice(0, 300)}`
+        `[batch:${job.batchId}] [${job.index}/${job.total}] ${ok ? "OK" : "ERR"} status=${upstream.status} phone=${finalFields.phone ?? job.phone} body=${raw.slice(0, 300)}`
       );
-      pushRecent({ ...job, phone: payload.phone ?? job.phone, status: upstream.status, ok, body: raw.slice(0, 200) });
+      pushRecent({
+        ...job,
+        phone: finalFields.phone ?? job.phone,
+        status: upstream.status,
+        ok,
+        body: raw.slice(0, 200),
+      });
     } catch (err) {
       state.done++;
       state.failed++;
       console.error(
-        `[batch:${job.batchId}] [${job.index}/${job.total}] NET_ERR phone=${payload.phone ?? job.phone} msg=${err.message}`
+        `[batch:${job.batchId}] [${job.index}/${job.total}] NET_ERR phone=${finalFields.phone ?? job.phone} msg=${err.message}`
       );
-      pushRecent({ ...job, phone: payload.phone ?? job.phone, status: 0, ok: false, body: err.message });
+      pushRecent({
+        ...job,
+        phone: finalFields.phone ?? job.phone,
+        status: 0,
+        ok: false,
+        body: err.message,
+      });
     }
 
     if (queue.length > 0 && !stopRequested) {
@@ -235,6 +274,7 @@ app.get("/api/status", (_req, res) => {
     queued: queue.length,
     intervalMs: INTERVAL_MS,
     phoneFormat: PHONE_FORMAT,
+    endpoint: BOSMI_URL,
     extraKeys: Object.keys(extra.fields),
     extraError: extra.error,
     keyAliases: aliasCfg.aliases,
@@ -335,7 +375,7 @@ app.listen(port, "0.0.0.0", () => {
   const extra = getExtraFields();
   const aliasCfg = getKeyAliases();
   console.log(
-    `bosmi-stk-bot listening on :${port} interval=${INTERVAL_MS}ms phoneFormat=${PHONE_FORMAT} ` +
+    `bosmi-stk-bot listening on :${port} url=${BOSMI_URL} interval=${INTERVAL_MS}ms phoneFormat=${PHONE_FORMAT} ` +
     `extraKeys=${Object.keys(extra.fields).join(",") || "none"} ` +
     `aliases=${Object.keys(aliasCfg.aliases).join(",") || "none"}`
   );
