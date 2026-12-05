@@ -1,7 +1,9 @@
 {
   "name": "bosmi-stk-bot",
-  "version": "1.0.0",
+  "version": "1.3.0",
+  "description": "Sequential Bosmi STK Push queue bot with live Render logs",
   "type": "module",
+  "main": "server.js",
   "scripts": {
     "start": "node server.js"
   },
