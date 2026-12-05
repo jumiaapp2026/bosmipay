@@ -109,8 +109,15 @@ async function processQueue() {
       ...extra.fields,
     };
 
+    if (job.reference) {
+      payload.reference = job.reference;
+    }
+    if (job.callbackUrl) {
+      payload.callback_url = job.callbackUrl;
+    }
+
     console.log(
-      `[batch:${job.batchId}] [${job.index}/${job.total}] SEND phone=${payload.phone} amount=${payload.amount}`
+      `[batch:${job.batchId}] [${job.index}/${job.total}] SEND phone=${payload.phone} amount=${payload.amount} ref=${payload.reference || "none"}`
     );
     console.log(
       `[bosmi:debug] keys=${Object.keys(payload).join(",")} ` +
@@ -204,6 +211,15 @@ app.post("/api/enqueue", (req, res) => {
     ? req.body.phones
     : String(req.body?.phones || "").split(/[\s,;]+/);
 
+  const rawRef = typeof req.body?.reference === "string" ? req.body.reference.trim() : "";
+  const rawCb = typeof req.body?.callback_url === "string" ? req.body.callback_url.trim() : "";
+
+  const extra = getExtraFields();
+  const proto = req.headers["x-forwarded-proto"] || req.protocol || "https";
+  const host = req.headers["x-forwarded-host"] || req.get("host");
+  const defaultCallback =
+    extra.fields?.callback_url || (host ? `${proto}://${host}/callback` : "");
+
   if (!Number.isInteger(amount) || amount < 1) {
     return res.status(400).json({ error: "amount must be a positive integer" });
   }
@@ -237,12 +253,20 @@ app.post("/api/enqueue", (req, res) => {
   state.total += valid.length;
 
   valid.forEach((phone, i) => {
+    const seqNum = startIndex + i + 1;
+    const resolvedRef = rawRef
+      ? rawRef.replace(/\{i\}/g, String(seqNum)).replace(/\{phone\}/g, phone)
+      : extra.fields?.reference || "";
+    const resolvedCb = rawCb || defaultCallback;
+
     queue.push({
       batchId: state.batchId,
-      index: startIndex + i + 1,
+      index: seqNum,
       total: state.total,
       phone,
       amount,
+      reference: resolvedRef,
+      callbackUrl: resolvedCb,
     });
   });
 
