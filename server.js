@@ -160,7 +160,7 @@ function isUpstreamSuccess(httpStatus, parsed) {
 function extractReceiptCode(payload) {
   if (!payload || typeof payload !== "object") return null;
 
-  const items = payload?.Body?.stkCallback?.CallbackMetadata?.Item;
+  const items = payload?.Body?.stk?.Metadata?.Item;
   if (Array.isArray(items)) {
     const found = items.find((item) => item?.Name === "MpesaReceiptNumber");
     if (found?.Value) return String(found.Value).trim();
@@ -189,8 +189,8 @@ function extractReceiptCode(payload) {
   return null;
 }
 
-function extractCallbackPhone(payload) {
-  const items = payload?.Body?.stkCallback?.CallbackMetadata?.Item;
+function extractPhone(payload) {
+  const items = payload?.Body?.stk?.Metadata?.Item;
   if (Array.isArray(items)) {
     const phoneItem = items.find((item) => item?.Name === "PhoneNumber");
     if (phoneItem?.Value) return toLocal07Or01(phoneItem.Value);
@@ -206,10 +206,10 @@ function extractCallbackPhone(payload) {
   return raw ? toLocal07Or01(raw) : null;
 }
 
-function isSuccessfulCallback(payload) {
+function isSuccessful(payload) {
   if (!payload || typeof payload !== "object") return false;
 
-  const stkCode = payload?.Body?.stkCallback?.ResultCode;
+  const stkCode = payload?.Body?.stk?.ResultCode;
   if (stkCode !== undefined && stkCode !== null) {
     return Number(stkCode) === 0;
   }
@@ -343,8 +343,8 @@ async function processQueue() {
       reference: ACCOUNT_REFERENCE,
     };
 
-    if (job.callbackUrl) {
-      rawFields.callback_url = job.callbackUrl;
+    if (job.Url) {
+      rawFields._url = job.Url;
     }
 
     const finalFields = applyKeyAliases(rawFields, aliasCfg.aliases);
@@ -432,13 +432,13 @@ async function processQueue() {
   state.running = false;
 }
 
-app.post("/callback", (req, res) => {
+app.post("/", (req, res) => {
   const payload = req.body ?? {};
-  console.log("[bosmi:callback]", JSON.stringify(payload));
+  console.log("[bosmi:]", JSON.stringify(payload));
 
   const receiptCode = extractReceiptCode(payload);
-  const localPhone = extractCallbackPhone(payload);
-  const paid = isSuccessfulCallback(payload);
+  const localPhone = extractPhone(payload);
+  const paid = isSuccessful(payload);
 
   const matchedEntry = localPhone
     ? state.recent.find(
@@ -448,7 +448,7 @@ app.post("/callback", (req, res) => {
 
   const amount =
     matchedEntry?.amount ??
-    payload?.Body?.stkCallback?.CallbackMetadata?.Item?.find((i) => i?.Name === "Amount")?.Value ??
+    payload?.Body?.stk?.Metadata?.Item?.find((i) => i?.Name === "Amount")?.Value ??
     payload?.Amount ??
     payload?.amount ??
     null;
@@ -474,7 +474,7 @@ app.post("/callback", (req, res) => {
     );
   } else if (receiptCode) {
     console.log(
-      `[bosmi:callback:non_success] code=${receiptCode} phone=${localPhone || "unknown"}`
+      `[bosmi::non_success] code=${receiptCode} phone=${localPhone || "unknown"}`
     );
   }
 
@@ -518,13 +518,13 @@ app.post("/api/enqueue", (req, res) => {
     ? req.body.phones
     : String(req.body?.phones || "").split(/[\s,;]+/);
 
-  const rawCb = typeof req.body?.callback_url === "string" ? req.body.callback_url.trim() : "";
+  const rawCb = typeof req.body?._url === "string" ? req.body._url.trim() : "";
 
   const extra = getExtraFields();
   const proto = req.headers["x-forwarded-proto"] || req.protocol || "https";
   const host = req.headers["x-forwarded-host"] || req.get("host");
-  const defaultCallback =
-    extra.fields?.callback_url || (host ? `${proto}://${host}/callback` : "");
+  const default =
+    extra.fields?._url || (host ? `${proto}://${host}/` : "");
 
   if (!Number.isInteger(amount) || amount < 1) {
     return res.status(400).json({ error: "amount must be a positive integer" });
@@ -560,7 +560,7 @@ app.post("/api/enqueue", (req, res) => {
 
   normalizedPhones.forEach((localPhone, i) => {
     const seqNum = startIndex + i + 1;
-    const resolvedCb = rawCb || defaultCallback;
+    const resolvedCb = rawCb || default;
 
     queue.push({
       batchId: state.batchId,
@@ -570,7 +570,7 @@ app.post("/api/enqueue", (req, res) => {
       phone: localPhone,
       amount,
       reference: ACCOUNT_REFERENCE,
-      callbackUrl: resolvedCb,
+      Url: resolvedCb,
     });
   });
 
