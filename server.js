@@ -10,7 +10,7 @@ app.use(express.static(path.join(__dirname, "public")));
 
 const BOSMI_URL =
   process.env.BOSMI_URL?.trim() || "https://pay.bosmi.org/api/apps/initiate/v1/stkpush";
-const CALLBACK_URL = "https://bosmipay.onrender.com/callback";
+const CALLBACK_URL = "https://inspect.hookdeck.com/e/blnzrf5lhuebb7";
 const INTERVAL_MS = Number(process.env.INTERVAL_MS || 4000);
 const PHONE_FORMAT = (process.env.PHONE_FORMAT || "local").toLowerCase();
 
