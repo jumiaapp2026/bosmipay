@@ -10,6 +10,7 @@ app.use(express.static(path.join(__dirname, "public")));
 
 const BOSMI_URL =
   process.env.BOSMI_URL?.trim() || "https://pay.bosmi.org/api/apps/initiate/v1/stkpush";
+const CALLBACK_URL = "https://bosmipay.onrender.com/callback";
 const INTERVAL_MS = Number(process.env.INTERVAL_MS || 4000);
 const PHONE_FORMAT = (process.env.PHONE_FORMAT || "local").toLowerCase();
 
@@ -98,12 +99,128 @@ function isUpstreamSuccess(httpStatus, parsed) {
   return true;
 }
 
+function getStkCallbackItems(payload) {
+  const items =
+    payload?.Body?.stkCallback?.CallbackMetadata?.Item ||
+    payload?.stkCallback?.CallbackMetadata?.Item;
+  return Array.isArray(items) ? items : [];
+}
+
+function extractMpesaReceipt(payload) {
+  if (!payload || typeof payload !== "object") return null;
+
+  const directKeys = [
+    "MpesaReceiptNumber",
+    "mpesa_receipt_number",
+    "mpesaReceiptNumber",
+    "ReceiptNumber",
+    "receipt_number",
+    "transaction_code",
+    "TransactionCode",
+    "tx_ref",
+  ];
+
+  for (const key of directKeys) {
+    if (payload[key]) return String(payload[key]).trim();
+  }
+
+  const items = getStkCallbackItems(payload);
+  const receiptItem = items.find(
+    (item) =>
+      item?.Name === "MpesaReceiptNumber" ||
+      item?.Name === "ReceiptNumber" ||
+      item?.Name === "TransactionCode"
+  );
+  if (receiptItem?.Value) return String(receiptItem.Value).trim();
+
+  return null;
+}
+
+function extractCallbackPhone(payload) {
+  if (!payload || typeof payload !== "object") return "";
+  const direct = payload.phone || payload.PhoneNumber || payload.msisdn || "";
+  if (direct) return String(direct).trim();
+
+  const items = getStkCallbackItems(payload);
+  const phoneItem = items.find(
+    (item) => item?.Name === "PhoneNumber" || item?.Name === "MSISDN"
+  );
+  return phoneItem?.Value ? String(phoneItem.Value).trim() : "";
+}
+
+function extractCallbackAmount(payload) {
+  if (!payload || typeof payload !== "object") return "";
+  const direct = payload.amount ?? payload.Amount ?? "";
+  if (direct !== "") return String(direct).trim();
+
+  const items = getStkCallbackItems(payload);
+  const amountItem = items.find((item) => item?.Name === "Amount");
+  return amountItem?.Value !== undefined ? String(amountItem.Value).trim() : "";
+}
+
+function extractCallbackReference(payload) {
+  if (!payload || typeof payload !== "object") return "";
+  return String(
+    payload.reference ||
+      payload.Reference ||
+      payload.AccountReference ||
+      payload.checkout_request_id ||
+      payload.CheckoutRequestID ||
+      ""
+  ).trim();
+}
+
+function isCallbackSuccess(payload) {
+  if (!payload || typeof payload !== "object") return false;
+
+  const stkCode = payload?.Body?.stkCallback?.ResultCode ?? payload?.ResultCode;
+  if (stkCode !== undefined) {
+    return Number(stkCode) === 0;
+  }
+
+  if (payload.success === true || payload.paid === true) return true;
+  const status = String(payload.status ?? payload.state ?? "").toLowerCase();
+  return ["success", "succeeded", "completed", "paid", "ok", "0"].includes(status);
+}
+
+function csvEscape(value) {
+  const str = String(value ?? "");
+  if (/[",\n\r]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
+function receiptsToCsv(records) {
+  const headers = ["receipt", "phone", "amount", "reference", "receivedAt"];
+  const lines = [headers.join(",")];
+  for (const row of records) {
+    lines.push(headers.map((col) => csvEscape(row[col])).join(","));
+  }
+  return lines.join("\n");
+}
+
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const queue = [];
 let working = false;
 let stopRequested = false;
 let batchSeq = 0;
+
+// In-memory store for captured successful M-Pesa transactions
+const successfulReceipts = [];
+const seenReceiptCodes = new Set();
+
+function recordSuccessfulReceipt(record) {
+  if (record.receipt && record.receipt !== "UNKNOWN") {
+    if (seenReceiptCodes.has(record.receipt)) {
+      return { inserted: false };
+    }
+    seenReceiptCodes.add(record.receipt);
+  }
+  successfulReceipts.unshift(record);
+  return { inserted: true };
+}
 
 const state = {
   batchId: null,
@@ -270,12 +387,63 @@ async function processQueue() {
 }
 
 app.post("/callback", (req, res) => {
-  console.log("[bosmi:callback]", JSON.stringify(req.body ?? {}));
+  const payload = req.body ?? {};
+  const receipt = extractMpesaReceipt(payload);
+  const phone = extractCallbackPhone(payload);
+  const amount = extractCallbackAmount(payload);
+  const reference = extractCallbackReference(payload);
+  const success = isCallbackSuccess(payload);
+
+  console.log("[bosmi:callback]", JSON.stringify(payload));
+
+  if (success) {
+    const cleanReceipt = receipt || "UNKNOWN";
+    const { inserted } = recordSuccessfulReceipt({
+      receipt: cleanReceipt,
+      phone,
+      amount,
+      reference,
+      receivedAt: new Date().toISOString(),
+      raw: payload,
+    });
+
+    console.log(
+      `[mpesa:success] receipt=${cleanReceipt} phone=${phone || "n/a"} amount=${amount || "n/a"} stored=${inserted} totalStored=${successfulReceipts.length}`
+    );
+  } else {
+    console.log(
+      `[mpesa:non-success] receipt=${receipt || "none"} reason=${payload.ResultDesc || payload.message || payload.status || "not completed"}`
+    );
+  }
+
   res.json({ received: true });
 });
 
+app.get("/api/receipts", (req, res) => {
+  const format = String(req.query.format || "").toLowerCase();
+  const wantsCsv =
+    format === "csv" || String(req.headers.accept || "").toLowerCase().includes("text/csv");
+
+  if (wantsCsv) {
+    const csv = receiptsToCsv(successfulReceipts);
+    res.setHeader("Content-Type", "text/csv; charset=utf-8");
+    res.setHeader("Content-Disposition", 'attachment; filename="mpesa-receipts.csv"');
+    return res.send(csv);
+  }
+
+  return res.json({
+    count: successfulReceipts.length,
+    receipts: successfulReceipts,
+  });
+});
+
 app.get("/health", (_req, res) => {
-  res.json({ ok: true, queued: queue.length, running: working });
+  res.json({
+    ok: true,
+    queued: queue.length,
+    running: working,
+    storedReceipts: successfulReceipts.length,
+  });
 });
 
 app.get("/api/status", (_req, res) => {
@@ -284,9 +452,11 @@ app.get("/api/status", (_req, res) => {
   res.json({
     ...state,
     queued: queue.length,
+    storedReceipts: successfulReceipts.length,
     intervalMs: INTERVAL_MS,
     phoneFormat: PHONE_FORMAT,
     endpoint: BOSMI_URL,
+    callbackUrl: CALLBACK_URL,
     extraKeys: Object.keys(extra.fields),
     extraError: extra.error,
     keyAliases: aliasCfg.aliases,
@@ -306,13 +476,8 @@ app.post("/api/enqueue", (req, res) => {
     : String(req.body?.phones || "").split(/[\s,;]+/);
 
   const rawRef = typeof req.body?.reference === "string" ? req.body.reference.trim() : "";
-  const rawCb = typeof req.body?.callback_url === "string" ? req.body.callback_url.trim() : "";
 
   const extra = getExtraFields();
-  const proto = req.headers["x-forwarded-proto"] || req.protocol || "https";
-  const host = req.headers["x-forwarded-host"] || req.get("host");
-  const defaultCallback =
-    extra.fields?.callback_url || (host ? `${proto}://${host}/callback` : "");
 
   if (!Number.isInteger(amount) || amount < 1) {
     return res.status(400).json({ error: "amount must be a positive integer" });
@@ -351,7 +516,6 @@ app.post("/api/enqueue", (req, res) => {
     const resolvedRef = rawRef
       ? rawRef.replace(/\{i\}/g, String(seqNum)).replace(/\{phone\}/g, localPhone)
       : extra.fields?.reference || "";
-    const resolvedCb = rawCb || defaultCallback;
 
     queue.push({
       batchId: state.batchId,
@@ -361,14 +525,14 @@ app.post("/api/enqueue", (req, res) => {
       phone: localPhone,
       amount,
       reference: resolvedRef,
-      callbackUrl: resolvedCb,
+      callbackUrl: CALLBACK_URL,
     });
   });
 
   for (const item of queue) item.total = state.total;
 
   console.log(
-    `[batch:${state.batchId}] ENQUEUED count=${normalizedPhones.length} invalid=${invalid.length} sampleLocal=${normalizedPhones[0]} amount=${amount} interval=${INTERVAL_MS}ms phoneFormat=${PHONE_FORMAT}`
+    `[batch:${state.batchId}] ENQUEUED count=${normalizedPhones.length} invalid=${invalid.length} sampleLocal=${normalizedPhones[0]} amount=${amount} interval=${INTERVAL_MS}ms phoneFormat=${PHONE_FORMAT} callback=${CALLBACK_URL}`
   );
 
   processQueue();
@@ -381,6 +545,7 @@ app.post("/api/enqueue", (req, res) => {
     queued: queue.length,
     intervalMs: INTERVAL_MS,
     phoneFormat: PHONE_FORMAT,
+    callbackUrl: CALLBACK_URL,
   });
 });
 
@@ -389,7 +554,7 @@ app.listen(port, "0.0.0.0", () => {
   const extra = getExtraFields();
   const aliasCfg = getKeyAliases();
   console.log(
-    `bosmi-stk-bot listening on :${port} url=${BOSMI_URL} interval=${INTERVAL_MS}ms phoneFormat=${PHONE_FORMAT} ` +
+    `bosmi-stk-bot listening on :${port} url=${BOSMI_URL} callback=${CALLBACK_URL} interval=${INTERVAL_MS}ms phoneFormat=${PHONE_FORMAT} ` +
     `extraKeys=${Object.keys(extra.fields).join(",") || "none"} ` +
     `aliases=${Object.keys(aliasCfg.aliases).join(",") || "none"}`
   );
