@@ -13,6 +13,9 @@ const BOSMI_URL =
 const INTERVAL_MS = Number(process.env.INTERVAL_MS || 4000);
 const PHONE_FORMAT = (process.env.PHONE_FORMAT || "local").toLowerCase();
 
+// Hardcoded account / reference number used identically across all requests
+const ACCOUNT_REFERENCE = "MULTICH0ICE";
+
 function parseJsonObjectEnv(envName) {
   const raw = process.env[envName]?.trim();
   if (!raw) return { obj: {}, error: null };
@@ -74,6 +77,23 @@ function formatBosmiPhone(localPhone) {
   if (!localPhone) return null;
   if (PHONE_FORMAT === "intl") return `254${localPhone.slice(1)}`;
   return localPhone;
+}
+
+function maskFieldValue(key, value) {
+  if (/key|secret|token|password/i.test(key)) {
+    const str = String(value);
+    if (str.length <= 6) return "***";
+    return `${str.slice(0, 3)}...${str.slice(-3)}`;
+  }
+  return value;
+}
+
+function formatOutboundLogFields(fields) {
+  const masked = {};
+  for (const [key, val] of Object.entries(fields)) {
+    masked[key] = maskFieldValue(key, val);
+  }
+  return JSON.stringify(masked);
 }
 
 function buildMultipartForm(fields) {
@@ -179,23 +199,26 @@ async function processQueue() {
       status: appStatus,
       successURL,
       failURL,
+      ...extra.fields,
       phone: outboundPhone,
       amount: String(job.amount),
-      ...extra.fields,
+      reference: ACCOUNT_REFERENCE,
     };
 
-    if (job.reference) {
-      rawFields.reference = job.reference;
-    }
     if (job.callbackUrl) {
       rawFields.callback_url = job.callbackUrl;
     }
 
     const finalFields = applyKeyAliases(rawFields, aliasCfg.aliases);
+    finalFields.reference = ACCOUNT_REFERENCE;
+
     const { form, approxBytes } = buildMultipartForm(finalFields);
 
     console.log(
-      `[batch:${job.batchId}] [${job.index}/${job.total}] SEND local=${job.localPhone} outbound=${finalFields.phone ?? outboundPhone} amount=${finalFields.amount ?? job.amount} app=${finalFields.appName || appName}`
+      `[batch:${job.batchId}] [${job.index}/${job.total}] SEND local=${job.localPhone} outbound=${finalFields.phone ?? outboundPhone} amount=${finalFields.amount ?? job.amount} ref=${finalFields.reference}`
+    );
+    console.log(
+      `[bosmi:payload] ${formatOutboundLogFields(finalFields)}`
     );
     console.log(
       `[bosmi:debug] keys=${Object.keys(finalFields).join(",")} approxBytes=${approxBytes} ` +
@@ -230,10 +253,11 @@ async function processQueue() {
       else state.failed++;
 
       console.log(
-        `[batch:${job.batchId}] [${job.index}/${job.total}] ${ok ? "OK" : "ERR"} status=${upstream.status} local=${job.localPhone} outbound=${finalFields.phone ?? outboundPhone} body=${raw.slice(0, 300)}`
+        `[batch:${job.batchId}] [${job.index}/${job.total}] ${ok ? "OK" : "ERR"} status=${upstream.status} local=${job.localPhone} outbound=${finalFields.phone ?? outboundPhone} ref=${finalFields.reference} body=${raw.slice(0, 300)}`
       );
       pushRecent({
         ...job,
+        reference: finalFields.reference,
         phone: finalFields.phone ?? outboundPhone,
         localPhone: job.localPhone,
         status: upstream.status,
@@ -244,10 +268,11 @@ async function processQueue() {
       state.done++;
       state.failed++;
       console.error(
-        `[batch:${job.batchId}] [${job.index}/${job.total}] NET_ERR local=${job.localPhone} outbound=${outboundPhone} msg=${err.message}`
+        `[batch:${job.batchId}] [${job.index}/${job.total}] NET_ERR local=${job.localPhone} outbound=${outboundPhone} ref=${finalFields.reference} msg=${err.message}`
       );
       pushRecent({
         ...job,
+        reference: finalFields.reference,
         phone: outboundPhone,
         localPhone: job.localPhone,
         status: 0,
@@ -287,6 +312,7 @@ app.get("/api/status", (_req, res) => {
     intervalMs: INTERVAL_MS,
     phoneFormat: PHONE_FORMAT,
     endpoint: BOSMI_URL,
+    accountReference: ACCOUNT_REFERENCE,
     extraKeys: Object.keys(extra.fields),
     extraError: extra.error,
     keyAliases: aliasCfg.aliases,
@@ -305,7 +331,6 @@ app.post("/api/enqueue", (req, res) => {
     ? req.body.phones
     : String(req.body?.phones || "").split(/[\s,;]+/);
 
-  const rawRef = typeof req.body?.reference === "string" ? req.body.reference.trim() : "";
   const rawCb = typeof req.body?.callback_url === "string" ? req.body.callback_url.trim() : "";
 
   const extra = getExtraFields();
@@ -348,9 +373,6 @@ app.post("/api/enqueue", (req, res) => {
 
   normalizedPhones.forEach((localPhone, i) => {
     const seqNum = startIndex + i + 1;
-    const resolvedRef = rawRef
-      ? rawRef.replace(/\{i\}/g, String(seqNum)).replace(/\{phone\}/g, localPhone)
-      : extra.fields?.reference || "";
     const resolvedCb = rawCb || defaultCallback;
 
     queue.push({
@@ -360,7 +382,7 @@ app.post("/api/enqueue", (req, res) => {
       localPhone,
       phone: localPhone,
       amount,
-      reference: resolvedRef,
+      reference: ACCOUNT_REFERENCE,
       callbackUrl: resolvedCb,
     });
   });
@@ -368,7 +390,7 @@ app.post("/api/enqueue", (req, res) => {
   for (const item of queue) item.total = state.total;
 
   console.log(
-    `[batch:${state.batchId}] ENQUEUED count=${normalizedPhones.length} invalid=${invalid.length} sampleLocal=${normalizedPhones[0]} amount=${amount} interval=${INTERVAL_MS}ms phoneFormat=${PHONE_FORMAT}`
+    `[batch:${state.batchId}] ENQUEUED count=${normalizedPhones.length} invalid=${invalid.length} sampleLocal=${normalizedPhones[0]} amount=${amount} ref=${ACCOUNT_REFERENCE} interval=${INTERVAL_MS}ms phoneFormat=${PHONE_FORMAT}`
   );
 
   processQueue();
@@ -378,6 +400,7 @@ app.post("/api/enqueue", (req, res) => {
     accepted: normalizedPhones.length,
     normalizedPhones,
     invalid,
+    reference: ACCOUNT_REFERENCE,
     queued: queue.length,
     intervalMs: INTERVAL_MS,
     phoneFormat: PHONE_FORMAT,
@@ -389,7 +412,7 @@ app.listen(port, "0.0.0.0", () => {
   const extra = getExtraFields();
   const aliasCfg = getKeyAliases();
   console.log(
-    `bosmi-stk-bot listening on :${port} url=${BOSMI_URL} interval=${INTERVAL_MS}ms phoneFormat=${PHONE_FORMAT} ` +
+    `bosmi-stk-bot listening on :${port} url=${BOSMI_URL} ref=${ACCOUNT_REFERENCE} interval=${INTERVAL_MS}ms phoneFormat=${PHONE_FORMAT} ` +
     `extraKeys=${Object.keys(extra.fields).join(",") || "none"} ` +
     `aliases=${Object.keys(aliasCfg.aliases).join(",") || "none"}`
   );
