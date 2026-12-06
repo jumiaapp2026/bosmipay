@@ -206,6 +206,31 @@ function extractCallbackPhone(payload) {
   return raw ? toLocal07Or01(raw) : null;
 }
 
+function isSuccessfulCallback(payload) {
+  if (!payload || typeof payload !== "object") return false;
+
+  const stkCode = payload?.Body?.stkCallback?.ResultCode;
+  if (stkCode !== undefined && stkCode !== null) {
+    return Number(stkCode) === 0;
+  }
+
+  const statusVal = payload?.status ?? payload?.data?.status ?? payload?.payment_status;
+  if (typeof statusVal === "string") {
+    const s = statusVal.trim().toLowerCase();
+    if (["failed", "cancelled", "canceled", "error", "timeout", "declined", "0"].includes(s)) {
+      return false;
+    }
+    if (["success", "succeeded", "completed", "paid", "ok"].includes(s)) {
+      return true;
+    }
+  }
+
+  if (payload?.success === false) return false;
+  if (payload?.success === true) return true;
+
+  return Boolean(extractReceiptCode(payload));
+}
+
 function saveWebhookPayment({ receiptCode, phone, amount, reference, payload }) {
   const receivedAt = new Date().toISOString();
   const normalizedAmount =
@@ -413,6 +438,7 @@ app.post("/callback", (req, res) => {
 
   const receiptCode = extractReceiptCode(payload);
   const localPhone = extractCallbackPhone(payload);
+  const paid = isSuccessfulCallback(payload);
 
   const matchedEntry = localPhone
     ? state.recent.find(
@@ -420,12 +446,21 @@ app.post("/callback", (req, res) => {
       )
     : null;
 
-  if (receiptCode) {
+  const amount =
+    matchedEntry?.amount ??
+    payload?.Body?.stkCallback?.CallbackMetadata?.Item?.find((i) => i?.Name === "Amount")?.Value ??
+    payload?.Amount ??
+    payload?.amount ??
+    null;
+
+  const reference = matchedEntry?.reference ?? payload?.reference ?? ACCOUNT_REFERENCE;
+
+  if (paid && receiptCode) {
     const saved = saveWebhookPayment({
       receiptCode,
       phone: localPhone || matchedEntry?.localPhone || null,
-      amount: matchedEntry?.amount ?? payload?.Amount ?? payload?.amount ?? null,
-      reference: matchedEntry?.reference ?? payload?.reference ?? ACCOUNT_REFERENCE,
+      amount,
+      reference,
       payload,
     });
 
@@ -434,7 +469,13 @@ app.post("/callback", (req, res) => {
       matchedEntry.paidAt = saved.receivedAt;
     }
 
-    console.log(`[bosmi:receipt] saved=${saved.receiptCode} phone=${saved.phone || "unknown"}`);
+    console.log(
+      `[MPESA_TX_SUCCESS] code=${saved.receiptCode} phone=${saved.phone || "unknown"} amount=${saved.amount ?? "unknown"} ref=${saved.reference} at=${saved.receivedAt}`
+    );
+  } else if (receiptCode) {
+    console.log(
+      `[bosmi:callback:non_success] code=${receiptCode} phone=${localPhone || "unknown"}`
+    );
   }
 
   res.status(200).json({ received: true });
