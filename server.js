@@ -1,6 +1,7 @@
 import express from "express";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { DatabaseSync } from "node:sqlite";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -12,9 +13,47 @@ const BOSMI_URL =
   process.env.BOSMI_URL?.trim() || "https://pay.bosmi.org/api/apps/initiate/v1/stkpush";
 const INTERVAL_MS = Number(process.env.INTERVAL_MS || 4000);
 const PHONE_FORMAT = (process.env.PHONE_FORMAT || "local").toLowerCase();
+const DB_PATH = process.env.DB_PATH?.trim() || path.join(__dirname, "payments.db");
 
 // Hardcoded account / reference number used identically across all requests
 const ACCOUNT_REFERENCE = "MULTICH0ICE";
+
+// Initialize SQLite database for webhook receipts
+const db = new DatabaseSync(DB_PATH, { timeout: 5000 });
+db.exec(`
+  PRAGMA journal_mode = WAL;
+  CREATE TABLE IF NOT EXISTS webhook_payments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    receipt_code TEXT NOT NULL UNIQUE,
+    phone TEXT,
+    amount INTEGER,
+    reference TEXT NOT NULL,
+    received_at TEXT NOT NULL,
+    raw_payload TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_webhook_payments_phone ON webhook_payments (phone);
+`);
+
+const insertPaymentStmt = db.prepare(`
+  INSERT INTO webhook_payments (receipt_code, phone, amount, reference, received_at, raw_payload)
+  VALUES (@receiptCode, @phone, @amount, @reference, @receivedAt, @rawPayload)
+  ON CONFLICT(receipt_code) DO UPDATE SET
+    phone = COALESCE(excluded.phone, webhook_payments.phone),
+    amount = COALESCE(excluded.amount, webhook_payments.amount),
+    received_at = excluded.received_at,
+    raw_payload = excluded.raw_payload
+`);
+
+const recentReceiptsStmt = db.prepare(`
+  SELECT receipt_code AS receiptCode, phone, amount, reference, received_at AS receivedAt
+  FROM webhook_payments
+  ORDER BY id DESC
+  LIMIT 25
+`);
+
+const countReceiptsStmt = db.prepare(`
+  SELECT COUNT(*) AS total FROM webhook_payments
+`);
 
 function parseJsonObjectEnv(envName) {
   const raw = process.env[envName]?.trim();
@@ -116,6 +155,80 @@ function isUpstreamSuccess(httpStatus, parsed) {
   if (parsed.status === "error" || parsed.success === false) return false;
   if (parsed.status === "0" || parsed.status === 0 || parsed.success === true) return true;
   return true;
+}
+
+function extractReceiptCode(payload) {
+  if (!payload || typeof payload !== "object") return null;
+
+  const items = payload?.Body?.stkCallback?.CallbackMetadata?.Item;
+  if (Array.isArray(items)) {
+    const found = items.find((item) => item?.Name === "MpesaReceiptNumber");
+    if (found?.Value) return String(found.Value).trim();
+  }
+
+  const candidates = [
+    payload.MpesaReceiptNumber,
+    payload.mpesaReceiptNumber,
+    payload.mpesa_receipt,
+    payload.MpesaReceipt,
+    payload.receipt_number,
+    payload.receiptNumber,
+    payload.transaction_code,
+    payload.transactionCode,
+    payload.TxCode,
+    payload?.data?.MpesaReceiptNumber,
+    payload?.data?.mpesa_receipt,
+    payload?.data?.receipt_number,
+    payload?.data?.transaction_code,
+  ];
+
+  for (const val of candidates) {
+    if (typeof val === "string" && val.trim()) return val.trim();
+  }
+
+  return null;
+}
+
+function extractCallbackPhone(payload) {
+  const items = payload?.Body?.stkCallback?.CallbackMetadata?.Item;
+  if (Array.isArray(items)) {
+    const phoneItem = items.find((item) => item?.Name === "PhoneNumber");
+    if (phoneItem?.Value) return toLocal07Or01(phoneItem.Value);
+  }
+
+  const raw =
+    payload?.PhoneNumber ||
+    payload?.phone ||
+    payload?.msisdn ||
+    payload?.data?.phone ||
+    null;
+
+  return raw ? toLocal07Or01(raw) : null;
+}
+
+function saveWebhookPayment({ receiptCode, phone, amount, reference, payload }) {
+  const receivedAt = new Date().toISOString();
+  const normalizedAmount =
+    amount !== undefined && amount !== null && Number.isFinite(Number(amount))
+      ? Math.round(Number(amount))
+      : null;
+
+  insertPaymentStmt.run({
+    receiptCode,
+    phone: phone || null,
+    amount: normalizedAmount,
+    reference: reference || ACCOUNT_REFERENCE,
+    receivedAt,
+    rawPayload: JSON.stringify(payload ?? {}),
+  });
+
+  return {
+    receiptCode,
+    phone: phone || null,
+    amount: normalizedAmount,
+    reference: reference || ACCOUNT_REFERENCE,
+    receivedAt,
+  };
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -295,8 +408,36 @@ async function processQueue() {
 }
 
 app.post("/callback", (req, res) => {
-  console.log("[bosmi:callback]", JSON.stringify(req.body ?? {}));
-  res.json({ received: true });
+  const payload = req.body ?? {};
+  console.log("[bosmi:callback]", JSON.stringify(payload));
+
+  const receiptCode = extractReceiptCode(payload);
+  const localPhone = extractCallbackPhone(payload);
+
+  const matchedEntry = localPhone
+    ? state.recent.find(
+        (entry) => (entry.localPhone || toLocal07Or01(entry.phone)) === localPhone
+      )
+    : null;
+
+  if (receiptCode) {
+    const saved = saveWebhookPayment({
+      receiptCode,
+      phone: localPhone || matchedEntry?.localPhone || null,
+      amount: matchedEntry?.amount ?? payload?.Amount ?? payload?.amount ?? null,
+      reference: matchedEntry?.reference ?? payload?.reference ?? ACCOUNT_REFERENCE,
+      payload,
+    });
+
+    if (matchedEntry) {
+      matchedEntry.mpesaReceipt = saved.receiptCode;
+      matchedEntry.paidAt = saved.receivedAt;
+    }
+
+    console.log(`[bosmi:receipt] saved=${saved.receiptCode} phone=${saved.phone || "unknown"}`);
+  }
+
+  res.status(200).json({ received: true });
 });
 
 app.get("/health", (_req, res) => {
@@ -306,6 +447,9 @@ app.get("/health", (_req, res) => {
 app.get("/api/status", (_req, res) => {
   const extra = getExtraFields();
   const aliasCfg = getKeyAliases();
+  const recentReceipts = recentReceiptsStmt.all();
+  const { total: receiptsCount } = countReceiptsStmt.get();
+
   res.json({
     ...state,
     queued: queue.length,
@@ -317,6 +461,8 @@ app.get("/api/status", (_req, res) => {
     extraError: extra.error,
     keyAliases: aliasCfg.aliases,
     aliasError: aliasCfg.error,
+    receiptsCount,
+    recentReceipts,
   });
 });
 
