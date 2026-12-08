@@ -114,36 +114,6 @@ function getStkCallbackItems(payload) {
   return Array.isArray(items) ? items : [];
 }
 
-function extractMpesaReceipt(payload) {
-  if (!payload || typeof payload !== "object") return null;
-
-  const directKeys = [
-    "MpesaReceiptNumber",
-    "mpesa_receipt_number",
-    "mpesaReceiptNumber",
-    "ReceiptNumber",
-    "receipt_number",
-    "transaction_code",
-    "TransactionCode",
-    "tx_ref",
-  ];
-
-  for (const key of directKeys) {
-    if (payload[key]) return String(payload[key]).trim();
-  }
-
-  const items = getStkCallbackItems(payload);
-  const receiptItem = items.find(
-    (item) =>
-      item?.Name === "MpesaReceiptNumber" ||
-      item?.Name === "ReceiptNumber" ||
-      item?.Name === "TransactionCode"
-  );
-  if (receiptItem?.Value) return String(receiptItem.Value).trim();
-
-  return null;
-}
-
 function extractCallbackPhone(payload) {
   if (!payload || typeof payload !== "object") return "";
   const direct = payload.phone || payload.PhoneNumber || payload.msisdn || "";
@@ -154,16 +124,6 @@ function extractCallbackPhone(payload) {
     (item) => item?.Name === "PhoneNumber" || item?.Name === "MSISDN"
   );
   return phoneItem?.Value ? String(phoneItem.Value).trim() : "";
-}
-
-function extractCallbackAmount(payload) {
-  if (!payload || typeof payload !== "object") return "";
-  const direct = payload.amount ?? payload.Amount ?? "";
-  if (direct !== "") return String(direct).trim();
-
-  const items = getStkCallbackItems(payload);
-  const amountItem = items.find((item) => item?.Name === "Amount");
-  return amountItem?.Value !== undefined ? String(amountItem.Value).trim() : "";
 }
 
 function extractCallbackReference(payload) {
@@ -191,23 +151,6 @@ function isCallbackSuccess(payload) {
   return ["success", "succeeded", "completed", "paid", "ok", "0"].includes(status);
 }
 
-function csvEscape(value) {
-  const str = String(value ?? "");
-  if (/[",\n\r]/.test(str)) {
-    return `"${str.replace(/"/g, '""')}"`;
-  }
-  return str;
-}
-
-function receiptsToCsv(records) {
-  const headers = ["receipt", "phone", "amount", "reference", "receivedAt"];
-  const lines = [headers.join(",")];
-  for (const row of records) {
-    lines.push(headers.map((col) => csvEscape(row[col])).join(","));
-  }
-  return lines.join("\n");
-}
-
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const queue = [];
@@ -215,13 +158,11 @@ let working = false;
 let stopRequested = false;
 let batchSeq = 0;
 
-// In-memory store for captured successful M-Pesa transactions & completed numbers
-const successfulReceipts = [];
-const seenReceiptCodes = new Set();
+// Track completed numbers in memory so we don't retry ones that already succeeded
 const completedPhones = new Set();
 const lastJobByPhone = new Map();
 
-function markPhonePaid(phone, reference) {
+function markPhoneCompleted(phone, reference) {
   const local = toLocal07Or01(phone);
   if (local) completedPhones.add(local);
   if (reference) {
@@ -232,19 +173,6 @@ function markPhonePaid(phone, reference) {
       }
     }
   }
-}
-
-function recordSuccessfulReceipt(record) {
-  markPhonePaid(record.phone, record.reference);
-
-  if (record.receipt && record.receipt !== "UNKNOWN") {
-    if (seenReceiptCodes.has(record.receipt)) {
-      return { inserted: false };
-    }
-    seenReceiptCodes.add(record.receipt);
-  }
-  successfulReceipts.unshift(record);
-  return { inserted: true };
 }
 
 const state = {
@@ -266,7 +194,7 @@ function pushRecent(entry) {
 function scheduleRetry(job, reason, delayMs = RETRY_DELAY_MS) {
   if (stopRequested) return false;
   if (completedPhones.has(job.localPhone)) {
-    console.log(`[batch:${job.batchId}] SKIP_RETRY phone=${job.localPhone} already paid`);
+    console.log(`[batch:${job.batchId}] SKIP_RETRY phone=${job.localPhone} already completed`);
     return false;
   }
 
@@ -304,7 +232,6 @@ async function processQueue() {
       break;
     }
 
-    // If the head job has a scheduled retryAfter timestamp in the future, wait or rotate
     const headIndex = queue.findIndex((item) => !item.retryAfter || item.retryAfter <= Date.now());
     if (headIndex === -1) {
       const soonest = Math.min(...queue.map((item) => item.retryAfter || Date.now()));
@@ -426,4 +353,226 @@ async function processQueue() {
       } catch {}
 
       const ok = isUpstreamSuccess(upstream.status, parsed);
-      const willRetry = !ok && scheduleRetry(job,
+      const willRetry = !ok && scheduleRetry(job, `http_${upstream.status}`);
+
+      if (ok) {
+        state.done++;
+        state.ok++;
+      } else if (!willRetry) {
+        state.done++;
+        state.failed++;
+      }
+
+      console.log(
+        `[batch:${job.batchId}] [${job.index}/${job.total}] ${ok ? "OK" : willRetry ? "RETRY" : "ERR"} (try ${attempt}/${maxAttempts}) status=${upstream.status} local=${job.localPhone} outbound=${finalFields.phone ?? outboundPhone} body=${raw.slice(0, 300)}`
+      );
+      pushRecent({
+        ...job,
+        attempt,
+        willRetry,
+        phone: finalFields.phone ?? outboundPhone,
+        localPhone: job.localPhone,
+        status: upstream.status,
+        ok,
+        body: raw.slice(0, 200),
+      });
+    } catch (err) {
+      const willRetry = scheduleRetry(job, `net_${err.message}`);
+      if (!willRetry) {
+        state.done++;
+        state.failed++;
+      }
+
+      console.error(
+        `[batch:${job.batchId}] [${job.index}/${job.total}] NET_ERR (try ${attempt}/${maxAttempts}) willRetry=${willRetry} local=${job.localPhone} outbound=${outboundPhone} msg=${err.message}`
+      );
+      pushRecent({
+        ...job,
+        attempt,
+        willRetry,
+        phone: outboundPhone,
+        localPhone: job.localPhone,
+        status: 0,
+        ok: false,
+        body: err.message,
+      });
+    }
+
+    if (queue.length > 0 && !stopRequested) {
+      console.log(`[batch:${job.batchId}] WAIT ${INTERVAL_MS}ms remaining=${queue.length}`);
+      await sleep(INTERVAL_MS);
+    }
+  }
+
+  console.log(
+    `[batch:${state.batchId}] COMPLETE done=${state.done}/${state.total} ok=${state.ok} failed=${state.failed} retries=${state.retries}`
+  );
+  working = false;
+  state.running = false;
+}
+
+app.post("/callback", (req, res) => {
+  const payload = req.body ?? {};
+  const phone = extractCallbackPhone(payload);
+  const reference = extractCallbackReference(payload);
+  const success = isCallbackSuccess(payload);
+
+  console.log("[bosmi:callback]", JSON.stringify(payload));
+
+  if (success) {
+    markPhoneCompleted(phone, reference);
+    console.log(`[stk:completed] phone=${phone || "n/a"} ref=${reference || "n/a"}`);
+  } else {
+    const reason = payload.ResultDesc || payload.message || payload.status || "not completed";
+    console.log(`[stk:non-success] phone=${phone || "n/a"} reason=${reason}`);
+
+    if (RETRY_ON_FAILED_CALLBACK) {
+      const localPhone = toLocal07Or01(phone) || lastJobByPhone.get(phone)?.localPhone;
+      const existingJob = localPhone ? lastJobByPhone.get(localPhone) : null;
+      if (existingJob && !completedPhones.has(existingJob.localPhone)) {
+        const retried = scheduleRetry(existingJob, `callback_${reason}`);
+        if (retried) {
+          state.done = Math.max(0, state.done - 1);
+          state.ok = Math.max(0, state.ok - 1);
+          processQueue();
+        }
+      }
+    }
+  }
+
+  res.json({ received: true });
+});
+
+app.get("/health", (_req, res) => {
+  res.json({
+    ok: true,
+    queued: queue.length,
+    running: working,
+  });
+});
+
+app.get("/api/status", (_req, res) => {
+  const extra = getExtraFields();
+  const aliasCfg = getKeyAliases();
+  res.json({
+    ...state,
+    queued: queue.length,
+    intervalMs: INTERVAL_MS,
+    maxRetries: MAX_RETRIES,
+    retryDelayMs: RETRY_DELAY_MS,
+    retryOnFailedCallback: RETRY_ON_FAILED_CALLBACK,
+    phoneFormat: PHONE_FORMAT,
+    endpoint: BOSMI_URL,
+    callbackUrl: CALLBACK_URL,
+    extraKeys: Object.keys(extra.fields),
+    extraError: extra.error,
+    keyAliases: aliasCfg.aliases,
+    aliasError: aliasCfg.error,
+  });
+});
+
+app.post("/api/stop", (_req, res) => {
+  if (queue.length > 0 || working) stopRequested = true;
+  res.json({ stopping: true, queued: queue.length });
+});
+
+app.post("/api/enqueue", (req, res) => {
+  const amount = Math.round(Number(req.body?.amount));
+  const rawList = Array.isArray(req.body?.phones)
+    ? req.body.phones
+    : String(req.body?.phones || "").split(/[\s,;]+/);
+
+  const rawRef = typeof req.body?.reference === "string" ? req.body.reference.trim() : "";
+  const reqMaxRetries =
+    req.body?.maxRetries !== undefined
+      ? Math.max(0, Number.parseInt(String(req.body.maxRetries), 10) || 0)
+      : MAX_RETRIES;
+
+  const extra = getExtraFields();
+
+  if (!Number.isInteger(amount) || amount < 1) {
+    return res.status(400).json({ error: "amount must be a positive integer" });
+  }
+
+  const normalizedPhones = [];
+  const invalid = [];
+  for (const item of rawList) {
+    const trimmed = String(item || "").trim();
+    if (!trimmed) continue;
+    const local07Or01 = toLocal07Or01(trimmed);
+    if (local07Or01) normalizedPhones.push(local07Or01);
+    else invalid.push(trimmed);
+  }
+
+  if (normalizedPhones.length === 0) {
+    return res.status(400).json({ error: "No valid numbers found", invalid });
+  }
+
+  stopRequested = false;
+  if (!working && queue.length === 0) {
+    batchSeq++;
+    state.batchId = batchSeq;
+    state.total = 0;
+    state.done = 0;
+    state.ok = 0;
+    state.failed = 0;
+    state.retries = 0;
+    state.recent = [];
+  }
+
+  const startIndex = state.total;
+  state.total += normalizedPhones.length;
+
+  normalizedPhones.forEach((localPhone, i) => {
+    completedPhones.delete(localPhone);
+    const seqNum = startIndex + i + 1;
+    const resolvedRef = rawRef
+      ? rawRef.replace(/\{i\}/g, String(seqNum)).replace(/\{phone\}/g, localPhone)
+      : extra.fields?.reference || "";
+
+    queue.push({
+      batchId: state.batchId,
+      index: seqNum,
+      total: state.total,
+      localPhone,
+      phone: localPhone,
+      amount,
+      attempt: 1,
+      maxRetries: reqMaxRetries,
+      reference: resolvedRef,
+      callbackUrl: CALLBACK_URL,
+    });
+  });
+
+  for (const item of queue) item.total = state.total;
+
+  console.log(
+    `[batch:${state.batchId}] ENQUEUED count=${normalizedPhones.length} invalid=${invalid.length} sampleLocal=${normalizedPhones[0]} amount=${amount} interval=${INTERVAL_MS}ms maxRetries=${reqMaxRetries} phoneFormat=${PHONE_FORMAT} callback=${CALLBACK_URL}`
+  );
+
+  processQueue();
+
+  return res.status(202).json({
+    batchId: state.batchId,
+    accepted: normalizedPhones.length,
+    normalizedPhones,
+    invalid,
+    queued: queue.length,
+    intervalMs: INTERVAL_MS,
+    maxRetries: reqMaxRetries,
+    retryDelayMs: RETRY_DELAY_MS,
+    phoneFormat: PHONE_FORMAT,
+    callbackUrl: CALLBACK_URL,
+  });
+});
+
+const port = process.env.PORT || 3000;
+app.listen(port, "0.0.0.0", () => {
+  const extra = getExtraFields();
+  const aliasCfg = getKeyAliases();
+  console.log(
+    `bosmi-stk-bot listening on :${port} url=${BOSMI_URL} callback=${CALLBACK_URL} interval=${INTERVAL_MS}ms maxRetries=${MAX_RETRIES} retryDelay=${RETRY_DELAY_MS}ms phoneFormat=${PHONE_FORMAT} ` +
+      `extraKeys=${Object.keys(extra.fields).join(",") || "none"} ` +
+      `aliases=${Object.keys(aliasCfg.aliases).join(",") || "none"}`
+  );
+});
